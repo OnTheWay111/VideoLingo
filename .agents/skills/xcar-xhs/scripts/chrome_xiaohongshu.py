@@ -372,6 +372,70 @@ class ChromeSession:
             time.sleep(2)
         raise RuntimeError("视频上传或转码等待超时，未执行后续操作")
 
+    def pk_cover_state(self):
+        """读取 PK 封面开关状态；封面面板未渲染时 present=False。"""
+        value = self.evaluate(
+            "(() => {"
+            " const root = document.querySelector('.pk-cover-panel-switch')"
+            "  || document.querySelector('.pk-cover-switch-trigger');"
+            " if (!root) return JSON.stringify({present: false});"
+            " const simulator = root.querySelector('.d-switch-simulator') || root;"
+            " const cls = String(simulator.className || '').split(/\\s+/);"
+            " return JSON.stringify({present: true, on: cls.indexOf('checked') >= 0});"
+            "})()")
+        return json.loads(value or "{}")
+
+    def click_element_center(self, selector):
+        """把元素滚动到视口内并发送真实鼠标点击。"""
+        value = self.evaluate(
+            "(() => { const element = document.querySelector(%s);"
+            " if (!element) return '';"
+            " element.scrollIntoView({block: 'center', inline: 'center'});"
+            " const rect = element.getBoundingClientRect();"
+            " return JSON.stringify({x: rect.x + rect.width / 2, y: rect.y + rect.height / 2});"
+            "})()" % json.dumps(selector))
+        point = json.loads(value or "{}")
+        if not point:
+            return False
+        for event_type in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent", {
+                "type": event_type, "x": point["x"], "y": point["y"],
+                "button": "left", "clickCount": 1,
+            })
+        return True
+
+    def enable_pk_cover(self):
+        """打开 PK 封面开关，让平台自动挑选更优封面；返回是否确认已开启。"""
+        state = self.pk_cover_state()
+        if not state.get("present"):
+            return False
+        # 新手引导浮层会挡住开关，先关闭。
+        self.evaluate(
+            "(() => {"
+            " const close = document.querySelector('.pk-cover-guide-close');"
+            " if (close) { close.click(); return true; }"
+            " const guide = document.querySelector('.pk-cover-guide');"
+            " if (!guide) return true;"
+            " const button = Array.from(guide.querySelectorAll('button'))"
+            "  .find(item => (item.innerText || '').trim() === '我知道了');"
+            " if (button) { button.click(); return true; }"
+            " return false;"
+            "})()")
+        time.sleep(1)
+        if state.get("on"):
+            return True
+        if not self.click_element_center(".pk-cover-switch-trigger"):
+            return False
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            state = self.pk_cover_state()
+            if state.get("on"):
+                return True
+            if not state.get("present"):
+                return False
+            time.sleep(1)
+        return False
+
     def click_publish(self, button_name="发布"):
         backend_node = self.publish_backend_node(button_name)
         if not backend_node:
@@ -409,6 +473,8 @@ class ChromeSession:
         self.dismiss_topic_suggestions()
         self.verify_content(plan)
         self.wait_for_upload("暂存离开" if action == "draft" else "发布")
+        if not self.enable_pk_cover():
+            print("警告：未开启 PK 封面（面板未出现或开关未响应），继续发布", flush=True)
         self.screenshot(Path(out_dir) / "browser" / ("%s_before.png" % plan["source_id"]))
 
     def discover_public_note_url(self):

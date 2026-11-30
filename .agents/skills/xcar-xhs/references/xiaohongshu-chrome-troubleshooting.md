@@ -7,13 +7,14 @@
 1. 按固定配置复制 Chrome `Default` 的 `Preferences` 和 `Local State` 到临时隔离配置，不修改原 Chrome。
 2. 启动独立 Chrome 和 CDP；用钥匙串 `Chrome Safe Storage` 密钥解密原 `Cookies` 库中 `xiaohongshu.com` 的 Cookie，通过 `Network.setCookie` 注入隔离会话（只统计条数、不打印值、不写文件）。
 3. 用 `Browser.getVersion` 取得 UA，把 `HeadlessChrome` 替换为 `Chrome`，避免平台进入降级页面。
-4. 打开发布页，确认账号和“上传视频”页面，而不是短信登录页。
-5. 通过 `DOM.setFileInputFiles` 上传视频，等到标题编辑页出现。
-6. 用 `Input.insertText` 填写标题、正文和话题，再读取页面值复核，不能只看截图。
-7. 用 `Accessibility.getFullAXTree` 找到名称为“发布”且 `disabled=false` 的按钮。按钮存在不等于可以发布。
-8. 对按钮执行 `DOM.scrollIntoViewIfNeeded`，用 `DOM.getBoxModel` 的 `model.content` 计算中心点，再用 `Input.dispatchMouseEvent` 发送真实鼠标按下和释放。
-9. 只有页面出现“发布成功”或进入 `/publish/success` 才登记 `published`，并保存成功截图。
-10. 只执行当前发布计划；错误、待确认或风控出现时停止，其他候选继续留在队列。
+4. 在标题/正文填写完成、上传就绪后，先关闭 PK 封面新手引导浮层，再打开「PK 封面」开关（`.pk-cover-panel-switch` 的 `.d-switch-simulator` 带 `checked` 才算开启），让平台自动挑选更优封面；面板未出现或开关未响应时记录警告并继续发布。
+5. 打开发布页，确认账号和“上传视频”页面，而不是短信登录页。
+6. 通过 `DOM.setFileInputFiles` 上传视频，等到标题编辑页出现。
+7. 用 `Input.insertText` 填写标题、正文和话题，再读取页面值复核，不能只看截图。
+8. 用 `Accessibility.getFullAXTree` 找到名称为“发布”且 `disabled=false` 的按钮。按钮存在不等于可以发布。
+9. 对按钮执行 `DOM.scrollIntoViewIfNeeded`，用 `DOM.getBoxModel` 的 `model.content` 计算中心点，再用 `Input.dispatchMouseEvent` 发送真实鼠标按下和释放。
+10. 只有页面出现“发布成功”或进入 `/publish/success` 才登记 `published`，并保存成功截图。
+11. 只执行当前发布计划；错误、待确认或风控出现时停止，其他候选继续留在队列。
 
 ## 二、实际踩过的坑与防错措施
 
