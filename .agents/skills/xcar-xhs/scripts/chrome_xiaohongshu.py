@@ -406,6 +406,8 @@ class ChromeSession:
             if self.editor_topics().count(topic) != 1:
                 raise RuntimeError("独立品牌话题 %s 复核失败，未执行提交" % topic)
             body = body.replace(topic + "[话题]#", topic)
+        # 平台会把已识别话题就地渲染成“#话题[话题]#”切片，复核前统一去掉该标记。
+        body = body.replace("[话题]#", "")
         expected = plan.get("full_text")
         if expected is None:  # 兼容旧调用，但仍检查完整正文。
             expected = "\n".join([plan["body"], " ".join(plan["topics"])])
