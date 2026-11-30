@@ -106,6 +106,22 @@ def test_load_plans_removes_preset_ai_disclosure_from_legacy_plan(tmp_path):
     assert plan["full_text"] == "正文\n\n讨论：问题？\n\n概念车画面\n\n#汽车 #概念车"
 
 
+def test_load_plans_adds_a_standalone_brand_to_existing_publication_plan(tmp_path):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    (tmp_path / "xiaohongshu_publish_plan.json").write_text(json.dumps({
+        "status": "ready", "action": "publish", "video_file": str(video), "brand": "Peugeot",
+        "full_text": "正文\n\n讨论：问题？\n\n#标致405T16 #派克峰",
+        "topics": ["#标致405T16", "#派克峰"],
+    }))
+
+    plan = chrome.load_plans(tmp_path)[0]
+
+    assert plan["brand_topic"] == "#标致"
+    assert plan["topics"] == ["#标致", "#Peugeot", "#标致405T16", "#派克峰"]
+    assert plan["full_text"] == "正文\n\n讨论：问题？\n\n#标致 #Peugeot #标致405T16 #派克峰"
+
+
 def test_click_publish_tracks_actual_click_for_unconfirmed_recovery():
     session = chrome.ChromeSession(headless=True)
     session.publish_backend_node = lambda button_name="发布": 42
@@ -215,6 +231,59 @@ def test_verify_content_tolerates_contenteditable_paragraph_spacing():
     )
 
     session.verify_content(plan)
+
+
+def test_verify_content_requires_a_platform_topic_with_the_exact_brand():
+    session = chrome.ChromeSession()
+    plan = {"title": "标题", "full_text": "正文\n\n#标致 #标致405T16", "brand_topic": "#标致"}
+    session.evaluate = lambda expression: (
+        plan["title"] if expression.endswith(".value") else plan["full_text"]
+    )
+    session.editor_topics = lambda: ["#标致405T16"]
+
+    with pytest.raises(RuntimeError, match="独立品牌话题 #标致"):
+        session.verify_content(plan)
+
+    session.editor_topics = lambda: ["#标致", "#标致405T16"]
+    session.verify_content(plan)
+
+
+def test_pk_cover_waits_for_switch_and_confirms_one_click(monkeypatch):
+    session = chrome.ChromeSession()
+    states = iter([{"present": False}, {"present": True, "on": False},
+                   {"present": True, "on": False}, {"present": True, "on": True}])
+    session.pk_cover_state = lambda: next(states)
+    guide_states = iter([False, True])
+    session.evaluate = lambda expression: next(guide_states)
+    clicks = []
+    session.click_element_center = lambda element: clicks.append(element) or True
+    monkeypatch.setattr(chrome.time, "sleep", lambda _: None)
+
+    assert session.enable_pk_cover()
+    assert len(clicks) == 1
+
+    session.pk_cover_state = lambda: {"present": True, "on": True}
+    assert session.enable_pk_cover()
+    assert len(clicks) == 1
+
+
+def test_publish_does_not_click_when_pk_cover_cannot_be_confirmed(tmp_path):
+    session = chrome.ChromeSession()
+    session.navigate_publish = lambda: None
+    session.upload = lambda _: None
+    session.editor_present = lambda: True
+    session.insert_text = lambda *_: None
+    session.fill_description = lambda _: None
+    session.wait_for_upload = lambda _: None
+    session.enable_pk_cover = lambda: False
+    clicks = []
+    session.click_publish = lambda: clicks.append("发布")
+    plan = {"title": "标题", "video_file": "video.mp4", "brand_topic": "#标致"}
+
+    with pytest.raises(RuntimeError, match="未确认 PK 封面已开启"):
+        session.publish_plan(tmp_path, plan)
+
+    assert not clicks
 
 
 def test_enter_failure_cleans_temporary_profile(tmp_path):

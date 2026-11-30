@@ -82,6 +82,35 @@ def test_queue_rejects_total_engagement_at_or_below_100(tmp_path):
     assert queue.records() == []
 
 
+@pytest.mark.parametrize(("brand", "expected"), [
+    ("Peugeot", ["#标致", "#Peugeot"]),
+    ("雪铁龙", ["#雪铁龙", "#Citroën"]),
+    ("Citroen", ["#雪铁龙", "#Citroën"]),
+    ("Panther", ["#Panther"]),
+])
+def test_publication_topics_reserve_the_standalone_brand(brand, expected):
+    original = ["#赛车", "#汽车", "#经典车型", "#派克峰", "#爬山赛", "#车文化"]
+
+    topics = xiaohongshu_publisher.publication_topics(brand, original)
+
+    assert topics == expected + original[:6 - len(expected)]
+    assert xiaohongshu_publisher.publication_topics(brand, topics) == topics
+
+
+def test_preview_inserts_brand_topic_alongside_existing_model_topics(tmp_path):
+    item = finalized_output(tmp_path)
+    item["topics"] = ["#本田S660", "#honda", "本田", "#敞篷车"]
+    approve_item(item)
+    (tmp_path / "manifest.json").write_text(json.dumps({"downloads": [item]}))
+    history = publish_history.PublishedHistory(tmp_path / "history.jsonl")
+
+    plan = xiaohongshu_publisher.build_plan(tmp_path, "123", history, action="preview")
+
+    assert plan["brand_topic"] == "#本田"
+    assert plan["topics"] == ["#本田", "#Honda", "#本田S660", "#敞篷车"]
+    assert plan["full_text"].endswith("\n\n#本田 #Honda #本田S660 #敞篷车")
+
+
 def test_history_matches_id_and_normalized_title_without_duplicates(tmp_path):
     path = tmp_path / "published.jsonl"
     history = publish_history.PublishedHistory(path)

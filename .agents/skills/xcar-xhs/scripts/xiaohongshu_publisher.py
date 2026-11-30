@@ -5,6 +5,7 @@ import argparse
 import datetime
 import json
 import sys
+import unicodedata
 from urllib.parse import urlsplit
 from pathlib import Path
 from publication_runtime import atomic_json, execution_lock
@@ -15,6 +16,8 @@ from content_policy import (
     body_with_discussion,
     content_duplicate,
     content_identity,
+    normalize_brand,
+    normalized,
     strip_material_source_disclosure,
     strip_preset_ai_disclosure,
     strip_repeated_discussion,
@@ -38,6 +41,53 @@ PUBLIC_NOTE_PREFIXES = (
     "https://www.xiaohongshu.com/explore/",
     "https://www.xiaohongshu.com/discovery/item/",
 )
+
+BRAND_TOPIC_NAMES = {
+    "Acura": "讴歌", "Alfa Romeo": "阿尔法罗密欧", "Alpine": "阿尔派",
+    "Aston Martin": "阿斯顿马丁",
+    "Audi": "奥迪", "Bentley": "宾利", "BMW": "宝马", "Bugatti": "布加迪",
+    "Buick": "别克", "Cadillac": "凯迪拉克", "Chevrolet": "雪佛兰", "Citroën": "雪铁龙",
+    "Denza": "腾势", "Dodge": "道奇", "Ferrari": "法拉利", "Ford": "福特",
+    "Honda": "本田", "Hyundai": "现代", "Jaguar": "捷豹", "Jeep": "吉普",
+    "Kia": "起亚", "Koenigsegg": "科尼赛克", "Lamborghini": "兰博基尼",
+    "Lancia": "蓝旗亚", "Land Rover": "路虎", "Lexus": "雷克萨斯", "Lincoln": "林肯",
+    "Lotus": "路特斯", "Maserati": "玛莎拉蒂", "Mazda": "马自达", "McLaren": "迈凯伦",
+    "Mercedes-Benz": "奔驰", "Mitsubishi": "三菱", "NIO": "蔚来", "Nissan": "日产",
+    "Pagani": "帕加尼", "Peugeot": "标致", "Pontiac": "庞蒂亚克", "Porsche": "保时捷",
+    "Renault": "雷诺", "Rolls-Royce": "劳斯莱斯", "Spyker": "世爵",
+    "Subaru": "斯巴鲁", "Suzuki": "铃木",
+    "Tesla": "特斯拉", "Toyota": "丰田", "Volkswagen": "大众", "Volvo": "沃尔沃",
+    "Yangwang": "仰望", "Zeekr": "极氪",
+}
+
+
+def topic_name_key(name):
+    decomposed = unicodedata.normalize("NFKD", normalized(name))
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+
+BRAND_TOPICS_BY_ALIAS = {
+    topic_name_key(normalize_brand(alias)): (chinese, english)
+    for english, chinese in BRAND_TOPIC_NAMES.items()
+    for alias in (english, chinese)
+}
+
+
+def publication_topics(brand, topics):
+    """补齐独立品牌名，把浏览器必须点选的话题放在首位。"""
+    brand = str(brand or "").strip()
+    key = topic_name_key(normalize_brand(brand))
+    if key in {"", "汽车", "车辆", "car", "cars"}:
+        raise ValueError("发布计划缺少可识别的汽车品牌，无法添加独立品牌话题")
+    result = []
+    seen = set()
+    for raw in (*BRAND_TOPICS_BY_ALIAS.get(key, (brand,)), *topics):
+        name = "".join(raw.split()).lstrip("#")
+        key = topic_name_key(name)
+        if key and key not in seen:
+            result.append("#" + name)
+            seen.add(key)
+    return result[:6]
 
 
 def load_manifest(out_dir):
@@ -218,14 +268,17 @@ def build_plan(out_dir, tweet_id, history, action="publish", queue=None, now=Non
     }
     if match:
         return {"status": "skipped", "reason": "already_published", "match": match, **base}
+    topics = publication_topics(item.get("brand"), topics)
     disclosure = str(item.get("ai_disclosure") or "").strip()
     question = details["discussion_question"]
     body = strip_repeated_discussion(body, question)
     full_text = body_with_discussion(body, question, disclosure) + "\n\n" + " ".join(topics)
     validate_no_material_source_copy(full_text)
     browser_actions = ["upload_video", "fill_title", "fill_body", "add_topics", "verify_upload"]
-    if action in ("publish", "draft"):
-        browser_actions.append("publish" if action == "publish" else "save_draft")
+    if action == "publish":
+        browser_actions.extend(["enable_pk_cover", "publish"])
+    elif action == "draft":
+        browser_actions.append("save_draft")
     return {
         "status": "ready",
         "platform": "xiaohongshu",
@@ -235,6 +288,7 @@ def build_plan(out_dir, tweet_id, history, action="publish", queue=None, now=Non
         "video_file": str(video),
         "body": body,
         "topics": topics,
+        "brand_topic": topics[0],
         "ai_disclosure": disclosure,
         "full_text": full_text,
         "browser_actions": browser_actions,

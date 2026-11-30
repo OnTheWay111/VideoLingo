@@ -26,6 +26,7 @@ from xiaohongshu_publisher import (
     attach_note,
     latest_records,
     ensure_publish_available,
+    publication_topics,
     record_draft,
     record_result,
     release_plan,
@@ -36,6 +37,8 @@ from xiaohongshu_publisher import (
 CHROME_BINARY = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 CHROME_DATA = "~/Library/Application Support/Google/Chrome"
 PUBLISH_URL = "https://creator.xiaohongshu.com/publish/publish?source=official&from=menu&target=video"
+BODY_SELECTOR = "textarea[placeholder*=描述], div[contenteditable=true]"
+TOPIC_MENU = "#creator-editor-topic-container"
 CHROME_SAFE_STORAGE = "Chrome Safe Storage"
 CHROME_EPOCH_OFFSET = 11644473600
 XHS_COOKIE_DOMAIN = "xiaohongshu.com"
@@ -326,16 +329,83 @@ class ChromeSession:
 
     def topic_suggestions_visible(self):
         return bool(self.evaluate(
-            "Array.from(document.querySelectorAll('*')).some(element => "
-            "(element.innerText || '').trim() === '新建话题' && element.offsetParent !== null)"))
+            f"Array.from(document.querySelectorAll('{TOPIC_MENU} .item'))"
+            ".some(item => item.getClientRects().length > 0)"))
+
+    def editor_topics(self):
+        return self.evaluate("""(() => {
+            const editor = document.querySelector(%s);
+            return Array.from(editor.querySelectorAll('a.tiptap-topic[data-topic]'), node => {
+                try {
+                    const name = JSON.parse(node.dataset.topic).name;
+                    return typeof name === 'string' ? '#' + name.trim() : null;
+                } catch {
+                    return null;
+                }
+            });
+        })()""" % json.dumps(BODY_SELECTOR)) or []
+
+    def add_brand_topic(self, topic):
+        opened = self.evaluate("""(() => {
+            const button = document.querySelector('button.contentBtn.topic-btn');
+            if (!button || button.disabled || !button.getClientRects().length) return false;
+            button.click();
+            return true;
+        })()""")
+        if not opened:
+            self.insert_text(BODY_SELECTOR, "#")
+        self.insert_text(BODY_SELECTOR, topic[1:])
+        suggestion = """Array.from(document.querySelectorAll(%s)).find(item =>
+            item.getClientRects().length && item.firstElementChild?.textContent.trim() === %s)
+        """ % (json.dumps(TOPIC_MENU + " .item"), json.dumps(topic))
+        deadline = time.monotonic() + min(self.timeout, 12)
+        clicked = False
+        while time.monotonic() < deadline:
+            if clicked:
+                if self.editor_topics().count(topic) == 1:
+                    return
+            else:
+                clicked = self.click_element_center(suggestion)
+            time.sleep(0.25)
+        raise RuntimeError("小红书未确认独立品牌话题 %s，未执行提交" % topic)
+
+    def fill_description(self, plan):
+        topic = plan["brand_topic"]
+        description, separator, topic_line = plan["full_text"].rpartition("\n\n")
+        if not separator or topic_line != " ".join(plan["topics"]):
+            raise ValueError("发布计划的正文与话题列表不一致")
+        self.insert_text(BODY_SELECTOR, description + "\n\n")
+        self.focus_description_end()
+        self.add_brand_topic(topic)
+        remaining = plan["topics"][1:]
+        if remaining:
+            self.focus_description_end()
+            self.insert_text(BODY_SELECTOR, " " + " ".join(remaining))
+        self.dismiss_topic_suggestions()
+
+    def focus_description_end(self):
+        self.evaluate("""(() => {
+            const editor = document.querySelector(%s);
+            editor.focus();
+            const tail = editor.lastElementChild;
+            const selection = window.getSelection();
+            selection.selectAllChildren(tail?.matches('p') ? tail : editor);
+            selection.collapseToEnd();
+        })()""" % json.dumps(BODY_SELECTOR))
 
     def verify_content(self, plan):
         title = self.evaluate("document.querySelector('input[placeholder*=标题]').value")
         if title != plan["title"]:
             raise RuntimeError("标题复核不一致，未点击发布")
         body = self.evaluate(
-            "(() => { const element = document.querySelector('textarea[placeholder*=描述], div[contenteditable=true]');"
-            " return element ? (element.value ?? element.innerText ?? '') : ''; })()") or ""
+            "(() => { const element = document.querySelector(%s);"
+            " return element ? (element.value ?? element.innerText ?? '') : ''; })()"
+            % json.dumps(BODY_SELECTOR)) or ""
+        topic = plan.get("brand_topic")
+        if topic:
+            if self.editor_topics().count(topic) != 1:
+                raise RuntimeError("独立品牌话题 %s 复核失败，未执行提交" % topic)
+            body = body.replace(topic + "[话题]#", topic)
         expected = plan.get("full_text")
         if expected is None:  # 兼容旧调用，但仍检查完整正文。
             expected = "\n".join([plan["body"], " ".join(plan["topics"])])
@@ -374,27 +444,31 @@ class ChromeSession:
 
     def pk_cover_state(self):
         """读取 PK 封面开关状态；封面面板未渲染时 present=False。"""
-        value = self.evaluate(
-            "(() => {"
-            " const root = document.querySelector('.pk-cover-panel-switch')"
-            "  || document.querySelector('.pk-cover-switch-trigger');"
-            " if (!root) return JSON.stringify({present: false});"
-            " const simulator = root.querySelector('.d-switch-simulator') || root;"
-            " const cls = String(simulator.className || '').split(/\\s+/);"
-            " return JSON.stringify({present: true, on: cls.indexOf('checked') >= 0});"
-            "})()")
-        return json.loads(value or "{}")
+        return self.evaluate("""(() => {
+            const root = document.querySelector('.pk-cover-panel-switch')
+                || document.querySelector('.pk-cover-switch-trigger');
+            if (!root || !root.getClientRects().length) return {present: false};
+            const simulator = root.querySelector('.d-switch-simulator') || root;
+            const checkbox = root.querySelector('input[type=checkbox]');
+            const switchElement = root.matches('[role=switch]') ? root : root.querySelector('[role=switch]');
+            const ariaChecked = switchElement?.getAttribute('aria-checked');
+            const on = ariaChecked === null || ariaChecked === undefined
+                ? (checkbox?.checked ?? simulator.classList.contains('checked'))
+                : ariaChecked === 'true';
+            return {present: true, on};
+        })()""")
 
-    def click_element_center(self, selector):
+    def click_element_center(self, element_expression):
         """把元素滚动到视口内并发送真实鼠标点击。"""
-        value = self.evaluate(
-            "(() => { const element = document.querySelector(%s);"
-            " if (!element) return '';"
-            " element.scrollIntoView({block: 'center', inline: 'center'});"
-            " const rect = element.getBoundingClientRect();"
-            " return JSON.stringify({x: rect.x + rect.width / 2, y: rect.y + rect.height / 2});"
-            "})()" % json.dumps(selector))
-        point = json.loads(value or "{}")
+        point = self.evaluate("""(() => {
+            const element = (%s);
+            if (!element || !element.getClientRects().length) return null;
+            element.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+            const rect = element.getBoundingClientRect();
+            const x = rect.x + rect.width / 2;
+            const y = rect.y + rect.height / 2;
+            return element.contains(document.elementFromPoint(x, y)) ? {x, y} : null;
+        })()""" % element_expression)
         if not point:
             return False
         for event_type in ("mousePressed", "mouseReleased"):
@@ -406,34 +480,30 @@ class ChromeSession:
 
     def enable_pk_cover(self):
         """打开 PK 封面开关，让平台自动挑选更优封面；返回是否确认已开启。"""
-        state = self.pk_cover_state()
-        if not state.get("present"):
-            return False
-        # 新手引导浮层会挡住开关，先关闭。
-        self.evaluate(
-            "(() => {"
-            " const close = document.querySelector('.pk-cover-guide-close');"
-            " if (close) { close.click(); return true; }"
-            " const guide = document.querySelector('.pk-cover-guide');"
-            " if (!guide) return true;"
-            " const button = Array.from(guide.querySelectorAll('button'))"
-            "  .find(item => (item.innerText || '').trim() === '我知道了');"
-            " if (button) { button.click(); return true; }"
-            " return false;"
-            "})()")
-        time.sleep(1)
-        if state.get("on"):
-            return True
-        if not self.click_element_center(".pk-cover-switch-trigger"):
-            return False
-        deadline = time.time() + 10
-        while time.time() < deadline:
+        deadline = time.monotonic() + min(self.timeout, 12)
+        clicked = False
+        while time.monotonic() < deadline:
             state = self.pk_cover_state()
             if state.get("on"):
                 return True
-            if not state.get("present"):
-                return False
-            time.sleep(1)
+            if state.get("present") and not clicked:
+                guide_closed = self.evaluate("""(() => {
+                    const guide = document.querySelector('.pk-cover-guide');
+                    const close = document.querySelector('.pk-cover-guide-close')
+                        || Array.from(guide?.querySelectorAll('button') || [])
+                            .find(button => button.innerText.trim() === '我知道了');
+                    if (close?.getClientRects().length) {
+                        close.click();
+                        return false;
+                    }
+                    return !guide?.getClientRects().length;
+                })()""")
+                if guide_closed:
+                    clicked = self.click_element_center("""
+                        document.querySelector('.pk-cover-switch-trigger') ||
+                        document.querySelector('.pk-cover-panel-switch .d-switch-simulator')
+                    """)
+            time.sleep(0.25)
         return False
 
     def click_publish(self, button_name="发布"):
@@ -460,6 +530,8 @@ class ChromeSession:
         })
 
     def prepare_plan(self, out_dir, plan, action="publish"):
+        if not plan.get("brand_topic"):
+            raise ValueError("发布计划缺少独立品牌话题")
         self.navigate_publish()
         self.upload(plan["video_file"])
         deadline = time.time() + self.timeout
@@ -468,13 +540,11 @@ class ChromeSession:
                 raise RuntimeError("上传后未出现标题编辑页")
             time.sleep(1)
         self.insert_text("input[placeholder*=标题]", plan["title"])
-        body_selector = "textarea[placeholder*=描述], div[contenteditable=true]"
-        self.insert_text(body_selector, plan["full_text"])
-        self.dismiss_topic_suggestions()
-        self.verify_content(plan)
+        self.fill_description(plan)
         self.wait_for_upload("暂存离开" if action == "draft" else "发布")
-        if not self.enable_pk_cover():
-            print("警告：未开启 PK 封面（面板未出现或开关未响应），继续发布", flush=True)
+        if action == "publish" and not self.enable_pk_cover():
+            raise RuntimeError("未确认 PK 封面已开启，未点击发布")
+        self.verify_content(plan)
         self.screenshot(Path(out_dir) / "browser" / ("%s_before.png" % plan["source_id"]))
 
     def discover_public_note_url(self):
@@ -631,6 +701,13 @@ def load_plans(out_dir, only=None):
         plan["full_text"] = strip_preset_ai_disclosure(plan["full_text"])
     if "ai_disclosure" in plan:
         plan["ai_disclosure"] = strip_preset_ai_disclosure(plan["ai_disclosure"])
+    if plan.get("brand") and "topics" in plan and "full_text" in plan:
+        description, separator, topic_line = plan["full_text"].rpartition("\n\n")
+        if not separator or topic_line.split() != plan["topics"]:
+            raise ValueError("发布计划的正文与话题列表不一致")
+        topics = publication_topics(plan["brand"], plan["topics"])
+        plan.update(topics=topics, brand_topic=topics[0],
+                    full_text=description + "\n\n" + " ".join(topics))
     if not Path(plan["video_file"]).is_file():
         raise ValueError("计划视频不存在：%s" % plan["video_file"])
     return [plan]

@@ -360,7 +360,9 @@ python3 .agents/skills/xcar-xhs/scripts/publish_pipeline.py \
 
 发布直接访问视频上传页 `https://creator.xiaohongshu.com/publish/publish?source=official&from=menu&target=video`。脚本复制 Chrome `Default` 的会话文件到临时隔离配置，在同一会话内预检并发布；原 Chrome 配置和标签页不修改，退出清理临时配置，不输出 Cookie 值。
 
-填写后核对完整标题及 `full_text`（正文、讨论问题、专项披露和话题，仅归一化空白），等待上传完成和无障碍树按钮启用后发送真实鼠标事件。只有明确成功提示或 `/publish/success` 才算成功，进入笔记管理页本身不算。`result_url` 与真实公开 `note_url` 分别保存。
+发布计划和已有计划按 `brand` 补齐独立品牌名。发布页优先从联想列表精确点选中文品牌话题（例如 `#标致`、`#雪铁龙`），没有已收录中文名时使用原品牌名。保存草稿和发布前均回读编辑器中的平台话题节点，并核对完整标题及 `full_text`。
+
+正式发布在上传就绪后打开「PK 封面」并确认开关已开启，由平台自动选择封面。品牌话题或开关状态复核失败时停止当前提交。上传完成且无障碍树中的发布按钮启用后发送真实鼠标事件。只有明确成功提示或 `/publish/success` 才算成功，进入笔记管理页本身不算。`result_url` 与真实公开 `note_url` 分别保存。
 
 独立登录诊断仍可使用已有当前计划执行：
 
