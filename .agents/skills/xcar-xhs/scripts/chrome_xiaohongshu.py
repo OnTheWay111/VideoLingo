@@ -411,7 +411,9 @@ class ChromeSession:
         expected = plan.get("full_text")
         if expected is None:  # 兼容旧调用，但仍检查完整正文。
             expected = "\n".join([plan["body"], " ".join(plan["topics"])])
-        if " ".join(body.split()) != " ".join(expected.split()):
+        # 编辑器会重排换行、插入不间断空格，并可能把品牌话题切片粘在正文末字后，
+        # 因此按“去空白后的文本完全一致”复核，仍能发现缺字、截断或重复。
+        if "".join(body.split()) != "".join(expected.split()):
             raise RuntimeError("正文或话题全文复核不一致，未点击发布")
 
     def editor_present(self):
