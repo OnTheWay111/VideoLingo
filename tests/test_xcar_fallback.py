@@ -159,3 +159,10 @@ def test_x_only_keeps_original_route_on_platform_denial(tmp_path, monkeypatch):
     monkeypatch.setattr(fallback_sources, 'peertube_hits', unexpected)
     result = pipeline.collect_model(brand_args(tmp_path, collection_source='x'), XBlocked())
     assert result['status'] == 'incomplete' and 'fallback' not in result
+
+
+@pytest.fixture(autouse=True)
+def completed_priority_discovery(monkeypatch):
+    # These tests isolate the downstream collection/review path.
+    # Real ordered discovery is exercised in test_collection_source_order.py.
+    monkeypatch.setattr('brand_collection.source_discovery', lambda *args: None)

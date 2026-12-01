@@ -122,11 +122,11 @@ python3 .agents/skills/xcar-xhs/scripts/candidate_pool.py withdraw \
 
 ## 车型备用来源
 
-品牌采集默认 `--collection-source auto`。X 登录预检、搜索接口拒绝或搜索超时时，同一车型任务保留原 X 游标、已下载素材和审核状态，改查备用来源。回执的 `fallback.trigger` 记录切换原因，`fallback.searches` 逐平台记录结果和失败，`pages_used` 仍只统计成功的 X 搜索页。X 成功返回空页时沿用原搜索策略。
+品牌采集默认 `--collection-source auto`，先按下方协议完成 TikTok → YouTube Shorts → Instagram Reels，再访问 X。X 登录预检、搜索接口拒绝或搜索超时时，同一车型任务保留原 X 游标、已下载素材和审核状态，改查备用来源。回执的 `fallback.trigger` 记录切换原因，`fallback.searches` 逐平台记录结果和失败，`pages_used` 仍只统计成功的 X 搜索页。X 成功返回空页时沿用原搜索策略。
 
 - **YouTube／Shorts**：已配置 `XCAR_YOUTUBE_API_KEY` 时由 YouTube Data API 搜同车型，并把可核对的视频链接和公开字段写入回执。YouTube 链接是线索，不进入下载或候选池。未配置密钥时，Agent 仍可用 `fallback.discovery_queries` 按车型在公开网页查找，顺着结果找到作者开放的下载原件或车厂媒体文件。密钥只在请求头使用。
 - **PeerTube**：通过 SepiaSearch 检索，当前自动查看 koreus.tv、tube.blueben.net、makertube.net 和 peertube.tv。只下载实例明确开放且同站提供的文件。预筛必须匹配品牌、车型、时长，并有至少一次公开点赞或评论。找不到合格素材时继续按同车型查其他来源。
-- **Vimeo、车厂媒体库、档案、创作者原件、TikTok 和 Instagram**：从原发布页的开放下载入口或作者提供的文件取得原件，用清单导入。平台值依次为 `vimeo`、`press`、`archive`、`creator`、`tiktok`、`instagram`。这条路径按来源页和原件审核，公开互动如实记录，不要求达到 X 的合计门槛。未取得文件的链接只作为线索，不写入清单。
+- **Vimeo、车厂媒体库、档案、创作者原件、TikTok 和 Instagram**：从原发布页的开放下载入口或作者提供的文件取得原件，用清单导入。平台值依次为 `vimeo`、`press`、`archive`、`creator`、`tiktok`、`youtube_shorts`、`instagram`。这条路径按来源页和原件审核，公开互动如实记录，不要求达到 X 的合计门槛。未取得文件的链接只作为线索，不写入清单。
 
 清单是 JSON 数组。每条填写 `platform`、`source_url`、`title` 和 `file`，文件相对路径以清单所在目录为基准。标题与可选 `description` 合计须能辨认品牌、车型。带 `--since` 的任务还须填写 `date`（YYYY-MM-DD）。可选互动为 `likes`、`replies`、`reposts`、`bookmarks` 和 `views`。同一媒体资料页提供多条原件时用不同的 `media_id` 区分。链接填写原始页面，避免把临时下载地址当作来源。
 
@@ -139,3 +139,25 @@ python3 .agents/skills/xcar-xhs/scripts/candidate_pipeline.py \
 `--source-file` 会直接启用备用来源。可用 `--collection-source alternate` 跳过 X，或在 X 恢复后用 `--collection-source x` 续查原 X 游标。用 `--retry-failed` 重试备用来源错误。对 `awaiting_review` 仍用 `--review-file` 恢复审核，入池须回读标题、正文、话题及视频文件。没有通过审核的实车文件时回执为 `incomplete`。现有 X 品牌互动门槛保持四项合计严格大于 100。已取得素材按来源 ID 及已记录的文件 SHA256 去重，平台转码后文件不同的情况仍由 Agent 比对画面。备用素材入池后仍处于保留状态。
 
 平台接口参考：[YouTube 搜索](https://developers.google.com/youtube/data/reference/rest/v3/search/list) · [PeerTube 下载](https://docs.joinpeertube.org/use/watch-video#download-a-video) · [Vimeo 下载](https://help.vimeo.com/hc/en-us/articles/12426502581265-How-to-download-a-video-on-Vimeo)。
+
+
+## 来源顺序与检索证据
+
+`auto` 在搜索 X 前返回 `awaiting_source_discovery`（退出码 3），回执的 `current_source` 为当前平台，`source_discovery_request` 指向任务、车型和检索词。当前 Agent 逐平台完成网页检索和原件获取；此状态是内部交接，不是让用户接手。禁止未经检索批量填写耗尽。
+
+取得原件则以 `--source-file` 导入，完成画面审核后入池；显式导入不会额外搜索 PeerTube 或其他平台。TikTok 使用 `/@作者/video/ID`，YouTube Shorts 使用 `https://www.youtube.com/shorts/视频ID`，Instagram 使用原始 Reels 链接。平台缺失互动保留“未采集”。现有去重、哈希、时长和文案审核继续生效。
+
+当前平台确实耗尽或不可用时，提交独立 JSON（示例值须替换为真实记录）：
+
+```json
+{
+  "job_id": "从请求复制",
+  "platform": "tiktok",
+  "status": "exhausted",
+  "evidence": [
+    {"query": "品牌 车型", "url": "https://www.tiktok.com/search?q=品牌车型", "result": "描述实际检索结果及不能采集的原因"}
+  ]
+}
+```
+
+`status` 仅接受 `exhausted`、`unavailable`；错误、登录限制或下载不可用须如实说明。用原命令加 `--source-discovery-file 文件` 继续。每次只接受当前平台的结果，同一记录可幂等重放，不能跳过前序平台。三站均有终态证据后才进入 X。旧 X 游标与备用来源记录保留；已下载素材优先审核。回执保存 `source_order` 和 `source_discovery`，供核对实际覆盖。

@@ -8,7 +8,7 @@ import re
 SCORE_THRESHOLD = 70
 MIN_TOTAL_ENGAGEMENT = 100
 BRAND_SERIES = "brand_models"
-COLLECTION_IMPORTED_PLATFORMS = frozenset({"vimeo", "press", "archive", "creator", "tiktok", "instagram"})
+COLLECTION_IMPORTED_PLATFORMS = frozenset({"vimeo", "press", "archive", "creator", "tiktok", "instagram", "youtube_shorts"})
 SCORE_RUBRIC = {
     "first_three_seconds": 25,
     "knowledge_point": 25,

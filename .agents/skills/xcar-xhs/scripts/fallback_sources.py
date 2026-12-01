@@ -196,6 +196,7 @@ def local_entry(record, directory):
     # 社媒跟踪参数和短网址不改变原帖 ID。
     native_formats = {
         'vimeo': ('vimeo.com', r'/(?:video/)?([0-9]+)(?:/[^/]*)?/?$'),
+        'youtube_shorts': ('youtube.com', r'/shorts/([A-Za-z0-9_-]{11})/?$'),
         'instagram': ('instagram.com', r'/(?:reel|p)/([A-Za-z0-9_-]+)/?$'),
         'tiktok': ('tiktok.com', r'/@[^/]+/video/([0-9]+)/?$'),
     }

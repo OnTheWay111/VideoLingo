@@ -349,3 +349,10 @@ def test_legacy_collection_copy_is_filled_in_place(tmp_path):
     assert updated['item']['video'] == media
     assert updated['item']['recommendation'] == '片段展示双环仪表。'
     assert backend.searches == [] and backend.downloads == ['1']
+
+
+@pytest.fixture(autouse=True)
+def completed_priority_discovery(monkeypatch):
+    # These tests isolate the downstream collection/review path.
+    # Real ordered discovery is exercised in test_collection_source_order.py.
+    monkeypatch.setattr('brand_collection.source_discovery', lambda *args: None)

@@ -152,6 +152,8 @@ def collect_alternates(args, state, add_candidate, matches, deadline, checkpoint
     for row in fallback_sources.local_entries(getattr(args, 'source_file', None)):
         add_candidate(row, external=True)
     checkpoint()
+    if getattr(args, 'source_file', None):
+        return
 
     def remember(platform, query, status, **result):
         fallback['searches'][platform + ':' + query] = dict(
@@ -191,6 +193,48 @@ def collect_alternates(args, state, add_candidate, matches, deadline, checkpoint
                          matched=len(matching), discovered=count, errors=errors)
             except fallback_sources.NETWORK_ERRORS as exc:
                 remember(platform, query, 'failed', error=str(exc))
+
+
+SOURCE_ORDER = ('tiktok', 'youtube_shorts', 'instagram', 'x')
+
+
+def source_discovery(args, state, out, checkpoint):
+    """Agent performs web discovery; only evidenced terminal results advance the order."""
+    progress = state.setdefault('source_discovery', {})
+    report_path = getattr(args, 'source_discovery_file', None)
+    if report_path:
+        report = read_json(Path(report_path))
+        if not isinstance(report, dict) or report.get('job_id') != state['job_id']:
+            raise ValueError('来源检索记录 job_id 不匹配')
+        platform = report.get('platform')
+        if platform not in SOURCE_ORDER[:-1]:
+            raise ValueError('未知顺序采集平台')
+        current = next((p for p in SOURCE_ORDER[:-1] if p not in progress), None)
+        if platform != current and report != progress.get(platform):
+            raise ValueError('来源检索记录必须对应当前平台，不得跳过前序平台')
+        if report.get('status') not in ('exhausted', 'unavailable'):
+            raise ValueError('只有已检索耗尽或确实不可用的平台可继续下一来源')
+        evidence = report.get('evidence')
+        if not isinstance(evidence, list) or not evidence or not all(
+                isinstance(e, dict) and isinstance(e.get('query'), str) and e['query'].strip()
+                and isinstance(e.get('url'), str) and e['url'].startswith('https://')
+                and isinstance(e.get('result'), str) and e['result'].strip() for e in evidence):
+            raise ValueError('来源检索记录须包含真实 query、url、result 证据')
+        progress[platform] = report
+        checkpoint()
+    current = next((p for p in SOURCE_ORDER[:-1] if p not in progress), None)
+    if current is None:
+        return None
+    request = dict(job_id=state['job_id'], platform=current, source_order=list(SOURCE_ORDER),
+                   target=state['target'], queries=fallback_queries(state['target']),
+                   instructions='检索当前平台实车短视频；取得开放原件后用 --source-file 导入并审核。'
+                   '只有实际耗尽或不可用时提交 --source-discovery-file，继续下一平台。')
+    path = out / 'source_discovery_request.json'
+    atomic_json(path, request)
+    return dict(status='awaiting_source_discovery', job_id=state['job_id'],
+                source_order=list(SOURCE_ORDER), current_source=current,
+                source_discovery=dict(progress), source_discovery_request=str(path),
+                pages_used=state['pages_used'], materials=[], rejected=[], failures=[], published=0)
 
 
 def collect_model(args, backend):
@@ -263,6 +307,20 @@ def collect_locked(args, backend, out, target, queue, history):
         return True
 
     checkpoint()
+    # Existing downloaded media is reviewed first; fresh searches follow the new order.
+    has_pending_media = any(e['status'] in ('discovered', 'downloaded', 'awaiting_review')
+                            for e in state['items'].values())
+    if (mode == 'auto' and not args.review_file and not getattr(args, 'source_file', None)
+            and not has_pending_media):
+        discovery = source_discovery(args, state, out, checkpoint)
+        if discovery:
+            atomic_json(receipt_path, discovery)
+            return discovery
+        # Old fallback checkpoints must not suppress X after the priority platforms.
+        if not state.get('priority_x_started'):
+            fallback_active = False
+            state['priority_x_started'] = True
+            checkpoint()
     if args.review_file:
         review = read_json(Path(args.review_file))
         receipt = read_json(receipt_path, {})
@@ -278,7 +336,7 @@ def collect_locked(args, backend, out, target, queue, history):
     else:
         page_limit = args.max_pages or brand_catalog.DEFAULT_MODEL_PAGE_LIMIT
         try:
-            while (not fallback_active and state['queries'] and state['pages_used'] < page_limit
+            while (not has_pending_media and not fallback_active and state['queries'] and state['pages_used'] < page_limit
                    and time.monotonic() < deadline):
                 query, cursor, page = state['queries'][0]
                 args.operation_timeout = max(1, int(deadline - time.monotonic()))
@@ -300,12 +358,13 @@ def collect_locked(args, backend, out, target, queue, history):
                 checkpoint()
         except fallback_sources.NETWORK_ERRORS as exc:
             if mode == 'auto' and fallback_sources.x_search_unavailable(exc):
-                state['fallback'] = dict(trigger=str(exc), searches={})
+                state.setdefault('fallback', dict(searches={}))
+                state['fallback']['trigger'] = str(exc)
                 fallback_active = True
                 checkpoint()
             else:
                 failures.append(dict(error=str(exc)))
-        if fallback_active:
+        if fallback_active and not has_pending_media:
             try:
                 collect_alternates(args, state, add_candidate, matches, deadline, checkpoint)
             except fallback_sources.NETWORK_ERRORS as exc:
@@ -353,7 +412,7 @@ def collect_locked(args, backend, out, target, queue, history):
                     entry['status'] = 'download_failed' if entry['status'] == 'discovered' else 'frames_failed'
             checkpoint()
 
-    unfinished = (not fallback_active and state['queries']
+    unfinished = (not has_pending_media and not fallback_active and state['queries']
                   and state['pages_used'] < (args.max_pages or brand_catalog.DEFAULT_MODEL_PAGE_LIMIT))
     waiting = review_request(state, out)
     for source_id, entry in state['items'].items():
@@ -403,7 +462,8 @@ def collect_locked(args, backend, out, target, queue, history):
                  TABLE_SEPARATOR]
         lines.extend(render_row(saved[source_id]['item']) for source_id in approved)
         (out / 'REPORT.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    result = dict(status=status, job_id=state['job_id'], pages_used=state['pages_used'],
+    result = dict(status=status, job_id=state['job_id'], source_order=list(SOURCE_ORDER),
+                  source_discovery=state.get('source_discovery', {}), pages_used=state['pages_used'],
                   materials=materials, rejected=rejected, failures=failures, published=0)
     if 'fallback' in state:
         result['fallback'] = dict(**state['fallback'], discovery_queries=fallback_queries(target),

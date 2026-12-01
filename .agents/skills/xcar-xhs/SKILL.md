@@ -1,14 +1,14 @@
 ---
 name: xcar-xhs
-description: 按品牌扩展稀有车型，或按历代名录逐车型选视频入池，X 检索异常时切换备用来源。也可按提示词或账号策略搜索、下载并核验 X 汽车视频，支持小红书自动选题及断点递补。用户明确要求发布时复用本机 Chrome Default。Use for X car video research, rare model discovery, and Xiaohongshu car content workflows.
+description: 按品牌扩展稀有车型，或按历代名录逐车型选视频入池，品牌采集按 TikTok → YouTube Shorts → Instagram Reels → X 顺序检索。也可按提示词或账号策略搜索、下载并核验 X 汽车视频，支持小红书自动选题及断点递补。用户明确要求发布时复用本机 Chrome Default。Use for X car video research, rare model discovery, and Xiaohongshu car content workflows.
 license: MIT
 ---
 
-# X 汽车视频搜索与下载（xcar-xhs）
+# 汽车视频搜索与下载（xcar-xhs）
 
 把一句自然语言提示词或内置账号策略变成「库存感知自动选题 → 增量 X 检索 → 下载前去重 → 下载抽帧 → Agent 核验与文案 → 可恢复定稿 → 只保存跨批次候选池」的流水线。默认入池即完成，不生成发布计划、不启动小红书浏览器；仅用户明确要求发布时进入独立发布流程。用户没有给选题时直接使用 `candidate_pipeline.py`，不要先追问主题；通用 X 主题筛选和其他平台 URL 素材核验请使用 `web-content-fetcher`，本 Skill 只负责汽车场景。
 
-指定品牌和车型采集时使用 `candidate_pipeline.py --brand Ferrari --model Modulo --out work/ferrari`，也支持名录参数。按品牌和车型名或别名检索。X 原帖收取四项互动（赞、评、转、藏）合计严格大于 100 的匹配原帖。同车型可收多条，按原帖与视频文件去重。X 登录、搜索权限或接口异常时，品牌任务沿用原目录自动切源，见[车型备用来源](references/candidate-pipeline.md#车型备用来源)。**下载后继续逐条核验画面并撰写视频标题、正文和话题。三项文案写入候选池且回读一致后，才计为采集完成。** 通过的素材以保留状态入池，发布评分另在编辑定稿时执行。
+指定品牌和车型采集时使用 `candidate_pipeline.py --brand Ferrari --model Modulo --out work/ferrari`，也支持名录参数。按品牌和车型名或别名检索。X 原帖收取四项互动（赞、评、转、藏）合计严格大于 100 的匹配原帖。同车型可收多条，按原帖与视频文件去重。品牌任务默认先 TikTok，再 YouTube Shorts、Instagram Reels，最后 X；前三个平台由 Agent 检索并导入开放原件，脚本按证据记录推进顺序。X 异常后的补充来源见[车型备用来源](references/candidate-pipeline.md#车型备用来源)。**下载后继续逐条核验画面并撰写视频标题、正文和话题。三项文案写入候选池且回读一致后，才计为采集完成。** 通过的素材以保留状态入池，发布评分另在编辑定稿时执行。
 
 **常规候选任务默认核验并入选至少 3 个视频，全部保存到持久队列；默认不发布。** 常规模式每条素材的 X 点赞数 + 评论数 + 转发数必须严格大于 100。品牌历代车型另计收藏数。等于 100 也淘汰，缺失互动字段按 0 计算。原帖明确以已知车型为主体时，在下载前核对排队中、已计划的候选（含保留项）和最近 30 天的有效发布历史；记录命中的车型、来源及原帖 ID。比较、版本不清和只有链接或账号名的素材保留审核机会。该互动门槛在下载前和入池前重复校验，不得绕过。下载失败、超时、互动不足、选题不达标、画面不合格、重复都只淘汰当前候选，不减少当批核验数量要求；必须继续翻页、补充同义检索式并扩大同栏目车型/场景搜索，递补到满足当批门槛后才能定稿。不得用低分或禁选素材凑数。素材存量紧张时可用 `--min-selected 1`（配合 `--top 1`）做小批补池，评分、互动、时长、禁选和去重标准一律不变。
 
@@ -91,11 +91,11 @@ python3 .venv-xfetch/bin/python .agents/skills/xfetch/scripts/xfetch.py auth che
 
 ### 品牌历代车型
 
-按品牌找稀有车时，扩展 **孤品、原型车、概念车、混动概念车、竞赛车、认证公路版、限量版、特别版、跑车、特殊结构量产车、地区专供车型和原厂专用车**。先查资料，锁定正式车型名及实车特征，再逐款找 X 视频。优先搜索可核实产量、用途、市场或独特结构的车型。见 [品牌车型扩展策略](references/candidate-pipeline.md#品牌车型扩展策略)。
+按品牌找稀有车时，扩展 **孤品、原型车、概念车、混动概念车、竞赛车、认证公路版、限量版、特别版、跑车、特殊结构量产车、地区专供车型和原厂专用车**。先查资料，锁定正式车型名及实车特征，再逐款按 TikTok → YouTube Shorts → Instagram Reels → X 找视频。优先搜索可核实产量、用途、市场或独特结构的车型。见 [品牌车型扩展策略](references/candidate-pipeline.md#品牌车型扩展策略)。
 
 1. 先查品牌官方历史档案、博物馆车型索引、官方发布资料和赛事档案。把有独立正式名称及实车证据的目标纳入同一名录，扩展车型可标注类别、稀有依据和画面辨认点。同车地区译名并入别名；年款、换代和配置沿用同一正式车型名时合并。独立品牌分别统计。用户要求历代全覆盖时，再按年代和市场交叉核对首款、停产及在售车型，并覆盖正式命名并推出的商用车、赛车及概念车。保存品牌成立年、截至本次检索的日期、逐车型首发年和可核对的来源。仅找稀有车或名录覆盖有缺口时，在 `coverage_gaps` 写明范围。
 2. 在本次品牌任务根目录保存 `brand_catalog.json`。字段如下，示例名称和链接均为占位。用第一条命令列出按首发年排序的名录、各车型现有库存和任务目录，再开始下载。已有合格排队素材计入覆盖，在最终汇报中标明“池内已有”。
-3. 按名录逐款运行采集，每款默认搜索三页。备用来源无合格素材时，按回执里的车型词查看 YouTube／Shorts、创作者下载页或车厂媒体库。取得开放下载原件后用 `--source-file` 续跑同一目录。返回 `awaiting_review` 时，从回执打开 `review_request.json`，逐条查看视频或抽帧，核对实车、具体版本及事实来源。排除游戏、渲染、同名商品和主体车型不符的视频，写明淘汰原因。保留同车型的合格素材，每条按[文案规则](#标题命名推荐话题与发布定稿必做)填写与本片看点对应的标题、正文和话题。
+3. 按名录逐款运行采集，默认顺序为 **TikTok → YouTube Shorts → Instagram Reels → X**（Shorts、Reels 属于第二优先层，层内按此顺序执行）。X 每款默认搜索三页。返回 `awaiting_source_discovery` 时，当前 Agent 读取 `source_discovery_request.json`，实际检索当前平台；该状态不是交给用户处理的终态。取得开放下载原件后用 `--source-file` 续跑同一目录。返回 `awaiting_review` 时，从回执打开 `review_request.json`，逐条查看视频或抽帧，核对实车、具体版本及事实来源。排除游戏、渲染、同名商品和主体车型不符的视频，写明淘汰原因。保留同车型的合格素材，每条按[文案规则](#标题命名推荐话题与发布定稿必做)填写与本片看点对应的标题、正文和话题。
 4. 将审核保存为独立 `review.json`，保留 `job_id`、原帖 ID 与视频哈希，追加 `--review-file <review.json>` 恢复同一命令。Agent 在同一任务内完成此步骤。审核字段和恢复方式见[品牌采集审核协议](references/candidate-pipeline.md#品牌采集审核协议)。
 5. 以车型目录下 `collection/candidate_receipt.json` 的 `complete`、`materials` 和 `rejected` 核对结果。标题仅为品牌车型、正文或话题缺失、任一列有占位文案时，继续审核补齐。完成后从候选池回读结果输出 `collection/REPORT.md`，逐条交付“视频标题｜正文｜话题”。零条通过时说明实际搜索范围和缺口。
 
@@ -117,6 +117,16 @@ python3 .venv-xfetch/bin/python .agents/skills/xfetch/scripts/xfetch.py auth che
 python3 .agents/skills/xcar-xhs/scripts/brand_catalog.py --brand '品牌正式名' --out work/品牌历代车型
 python3 .agents/skills/xcar-xhs/scripts/candidate_pipeline.py --brand-catalog work/品牌历代车型/brand_catalog.json --model '车型正式名' --out work/品牌历代车型
 ```
+
+### 品牌采集来源顺序与交接
+
+品牌采集的 `auto` 模式使用 **TikTok → YouTube Shorts → Instagram Reels → X**。前序来源找到原件时先下载审核、去重并入池；通过后即可完成该车型。素材被淘汰或无法取得原件时继续同平台检索，实际耗尽或不可用才记录证据进入下一来源。不能把未检索写成无结果，也不能因没有专用 API 密钥直接跳到 X。
+
+TikTok、Shorts、Reels 目前由当前 Agent 使用可用网页检索工具查找；脚本负责顺序、断点、文件导入与审核，不宣称具有三站自动搜索接口。以车型名及别名检索，核实原始视频页；Shorts 须为 `/shorts/`，Reels 优先 `/reel/`。取得开放下载原件后使用 `--source-file`，平台字段分别为 `tiktok`、`youtube_shorts`、`instagram`。只有链接不算采集完成。
+
+没有可用原件时，保存单个平台的检索证据，并在原命令追加 `--source-discovery-file <文件>`。协议见[来源顺序与检索证据](references/candidate-pipeline.md#来源顺序与检索证据)。审核继续使用 `--review-file`，原有内容门槛与 X 互动门槛保持不变。已下载的旧任务先完成审核，新的检索遵循新顺序。明确指定 `--collection-source x` 或 `alternate`、直接导入 `--source-file` 时视为指定来源；不会要求先补做其他平台检索。
+
+本顺序适用于品牌／车型素材采集。常规库存自动补池及底层 finder 仍为 X 专项流程；不要把其命令当作多平台顺序采集入口。
 
 ### 常规自动补池
 
