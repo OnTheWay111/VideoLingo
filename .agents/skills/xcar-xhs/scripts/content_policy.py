@@ -8,6 +8,7 @@ import re
 SCORE_THRESHOLD = 70
 MIN_TOTAL_ENGAGEMENT = 100
 BRAND_SERIES = "brand_models"
+COLLECTION_IMPORTED_PLATFORMS = frozenset({"vimeo", "press", "archive", "creator", "tiktok", "instagram"})
 SCORE_RUBRIC = {
     "first_three_seconds": 25,
     "knowledge_point": 25,
@@ -67,6 +68,23 @@ def engagement_rejection_reason(item, minimum=MIN_TOTAL_ENGAGEMENT):
     return "互动总量 %d ≤ %d（点赞 %d + 评论 %d + 转发 %d%s）" % (
         total, minimum, counts["likes"], counts["replies"], counts["reposts"],
         (" + 收藏 %d" % counts["bookmarks"]) if "bookmarks" in counts else "")
+
+
+def collection_source_rejection(item):
+    # 品牌采集按来源验收，缺失的外站互动保留为未知。
+    candidate = item.get('candidate', item)
+    platform = candidate.get('platform', 'x')
+    if platform == 'x':
+        return engagement_rejection_reason(item)
+    if platform == 'peertube':
+        if candidate.get('download_method') != 'platform_download':
+            return 'PeerTube 缺少开放下载记录'
+        if _count(candidate.get('likes')) + _count(candidate.get('replies')) < 1:
+            return 'PeerTube 至少需要 1 次公开点赞或评论'
+        return ''
+    if platform in COLLECTION_IMPORTED_PLATFORMS:
+        return '' if candidate.get('download_method') == 'imported_source_file' else '缺少导入原件记录'
+    return '未知品牌素材来源'
 
 
 def compact_video_title(title):

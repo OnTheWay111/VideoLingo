@@ -1,18 +1,20 @@
 """逐车型下载、审核及保留入池，同车型可收录多条实车视频。"""
 import json
+import os
 import subprocess
 import time
 import uuid
 from pathlib import Path
 
 import brand_catalog
+import fallback_sources
 import finder
 from candidate_review import file_digest, validate_collection_review
-from content_policy import (BRAND_SERIES, compact_video_title, engagement_total,
+from content_policy import (BRAND_SERIES, collection_source_rejection, compact_video_title,
                             normalized, strip_repeated_discussion)
 from finalize import (TABLE_HEADER, TABLE_SEPARATOR, apply_publish_content, candidate_result,
                       normalize_publish, render_row)
-from publication_queue import PublicationQueue
+from publication_queue import PublicationQueue, collection_media_duplicate
 from publication_runtime import atomic_json
 from publish_history import PublishedHistory, locked_history, match_record
 from query_schedule import search_text
@@ -34,13 +36,23 @@ def collection_target(args):
     raise ValueError('名录没有该车型：' + args.model)
 
 
-def prepare_review(entry, out, backend):
+def prepare_review(entry, out, backend, known_media):
     item = entry['item']
     path = Path(item['video']['file'])
     if not path.is_file() or not path.stat().st_size:
         raise ValueError('采集视频文件缺失或为空')
-    entry['video_sha256'] = file_digest(path)
+    digest = file_digest(path)
+    duplicate = known_media.get(digest)
+    if duplicate and duplicate != item['candidate']['id']:
+        entry.update(status='rejected', reason='与原帖 ' + duplicate + ' 为同一视频文件')
+        return
+    entry['video_sha256'] = digest
     item['frames'] = item.get('frames') or backend.frames(item, out)
+    if item['candidate'].get('platform') and not item['frames']:
+        raise ValueError('备用素材未取得可供审核的抽帧')
+    known_media[digest] = item['candidate']['id']
+    item['candidate'].pop('download_url', None)
+    item['candidate'].pop('import_file', None)
     entry.update(status='awaiting_review')
     entry.pop('error', None)
 
@@ -127,6 +139,60 @@ def review_request(state, out):
     return str(path)
 
 
+def fallback_queries(target):
+    brand, model = target['brand'], target['model']
+    names = [model, *target['aliases']]
+    return list(dict.fromkeys(name if brand_catalog.matches_caption(
+        dict(model=brand, aliases=target['brand_aliases']), name) else f'{brand} {name}'
+        for name in names))[:2]
+
+
+def collect_alternates(args, state, add_candidate, matches, deadline, checkpoint):
+    fallback = state['fallback']
+    for row in fallback_sources.local_entries(getattr(args, 'source_file', None)):
+        add_candidate(row, external=True)
+    checkpoint()
+
+    def remember(platform, query, status, **result):
+        fallback['searches'][platform + ':' + query] = dict(
+            platform=platform, query=query, status=status, **result)
+        checkpoint()
+
+    key = os.environ.get(fallback_sources.YOUTUBE_KEY)
+    alternate_budget = min(args.max_pages or brand_catalog.DEFAULT_MODEL_PAGE_LIMIT, 2)
+    for query in fallback_queries(state['target'])[:alternate_budget]:
+        if time.monotonic() >= deadline:
+            break
+        for platform in ('youtube', 'peertube'):
+            record = fallback['searches'].get(platform + ':' + query)
+            if (record and (record['status'] == 'ok' or not getattr(args, 'retry_failed', False))
+                    or platform == 'youtube' and not key or time.monotonic() >= deadline):
+                continue
+            errors, count = [], 0
+            try:
+                if platform == 'youtube':
+                    leads = fallback_sources.youtube_leads(query, deadline, key)
+                    relevant = [lead for lead in leads if matches(lead['title'] + ' ' + lead.pop('description'))
+                                and (not args.since or lead['date'] >= args.since)]
+                    remember(platform, query, 'ok', leads=relevant)
+                    continue
+                hits = fallback_sources.peertube_hits(query, deadline)
+                matching = [hit for hit in hits if matches(hit['text']) and
+                            (not hit.get('duration') or hit['duration'] <= args.max_duration)]
+                for hit in matching[:5]:
+                    try:
+                        row = fallback_sources.peertube_video(hit, deadline, args.max_height)
+                    except fallback_sources.NETWORK_ERRORS as exc:
+                        errors.append(str(exc))
+                        continue
+                    if row and add_candidate(row, external=True):
+                        count += 1
+                remember(platform, query, 'failed' if errors else 'ok',
+                         matched=len(matching), discovered=count, errors=errors)
+            except fallback_sources.NETWORK_ERRORS as exc:
+                remember(platform, query, 'failed', error=str(exc))
+
+
 def collect_model(args, backend):
     target = collection_target(args)
     out = brand_catalog.model_dir(args.out, target) / 'collection'
@@ -166,6 +232,36 @@ def collect_locked(args, backend, out, target, queue, history):
 
     deadline = time.monotonic() + args.max_seconds
     failures = []
+    mode = getattr(args, 'collection_source', 'auto')
+    if mode != 'x' and (mode == 'alternate' or getattr(args, 'source_file', None)):
+        state.setdefault('fallback', dict(trigger='直接使用备用来源', searches={}))
+    fallback_active = mode != 'x' and 'fallback' in state
+    makes = dict(model=target['brand'], aliases=target['brand_aliases'])
+
+    def matches(text):
+        return all(brand_catalog.matches_caption(identity, text) for identity in (makes, target))
+
+    def add_candidate(candidate, external=False):
+        source_id = candidate['id']
+        if source_id in pool or match_record(records, source_id):
+            return False
+        if external and (not matches(candidate['text'])
+                         or args.since and candidate['date'] < args.since
+                         or candidate.get('duration') and candidate['duration'] > args.max_duration):
+            return False
+        candidate['topic_series_id'] = BRAND_SERIES
+        if collection_source_rejection(candidate):
+            return False
+        existing = state['items'].get(source_id)
+        if existing:
+            old = existing['item']['candidate']
+            if (existing['status'] == 'download_failed' and candidate.get('import_file')
+                    and (getattr(args, 'retry_failed', False) or old.get('import_file') != candidate['import_file'])):
+                existing.update(status='discovered', item=dict(candidate=candidate))
+            return False
+        state['items'][source_id] = dict(status='discovered', item=dict(candidate=candidate))
+        return True
+
     checkpoint()
     if args.review_file:
         review = read_json(Path(args.review_file))
@@ -181,9 +277,9 @@ def collect_locked(args, backend, out, target, queue, history):
         checkpoint()
     else:
         page_limit = args.max_pages or brand_catalog.DEFAULT_MODEL_PAGE_LIMIT
-        makes = dict(model=target['brand'], aliases=target['brand_aliases'])
         try:
-            while state['queries'] and state['pages_used'] < page_limit and time.monotonic() < deadline:
+            while (not fallback_active and state['queries'] and state['pages_used'] < page_limit
+                   and time.monotonic() < deadline):
                 query, cursor, page = state['queries'][0]
                 args.operation_timeout = max(1, int(deadline - time.monotonic()))
                 tweets, following = backend.search(search_text(query, {'since': args.since}), cursor, page, out)
@@ -192,22 +288,42 @@ def collect_locked(args, backend, out, target, queue, history):
                     if not source_id or source_id in pool or source_id in state['items']:
                         continue
                     caption = tweet.get('text') or ''
-                    if not all(brand_catalog.matches_caption(identity, caption) for identity in (makes, target)):
+                    if not matches(caption):
                         continue
                     candidate = finder.normalize(tweet, None, [], False)
-                    if not candidate or match_record(records, source_id):
-                        continue
-                    candidate['topic_series_id'] = BRAND_SERIES
-                    if engagement_total(candidate) > 100:
-                        state['items'][source_id] = dict(status='discovered', item=dict(candidate=candidate))
+                    if candidate:
+                        add_candidate(candidate)
                 state['queries'].pop(0)
                 if following and following != cursor:
                     state['queries'].append((query, following, page + 1))
                 state['pages_used'] += 1
                 checkpoint()
-        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-            failures.append(dict(error=str(exc)))
-        for source_id, entry in state['items'].items():
+        except fallback_sources.NETWORK_ERRORS as exc:
+            if mode == 'auto' and fallback_sources.x_search_unavailable(exc):
+                state['fallback'] = dict(trigger=str(exc), searches={})
+                fallback_active = True
+                checkpoint()
+            else:
+                failures.append(dict(error=str(exc)))
+        if fallback_active:
+            try:
+                collect_alternates(args, state, add_candidate, matches, deadline, checkpoint)
+            except fallback_sources.NETWORK_ERRORS as exc:
+                failures.append(dict(error=str(exc)))
+        known_media = {
+            digest: source_id for source_id, pooled in pool.items()
+            if (digest := (pooled['item'].get('verification') or {}).get('video_sha256'))
+        }
+        known_media.update({
+            entry['video_sha256']: source_id for source_id, entry in state['items'].items()
+            if entry.get('video_sha256') and entry['status'] in ('awaiting_review', 'approved')
+        })
+        downloads = 0
+        for entry in state['items'].values():
+            if getattr(args, 'retry_failed', False):
+                entry['status'] = {'download_failed': 'discovered', 'frames_failed': 'downloaded'}.get(
+                    entry['status'], entry['status'])
+            candidate = entry['item']['candidate']
             if entry['status'] not in ('discovered', 'downloaded'):
                 continue
             if time.monotonic() >= deadline:
@@ -215,26 +331,40 @@ def collect_locked(args, backend, out, target, queue, history):
             args.operation_timeout = max(1, int(deadline - time.monotonic()))
             try:
                 if entry['status'] == 'discovered':
-                    video, error = backend.download(entry['item']['candidate'], out)
-                    if error or not video:
-                        raise ValueError(error or '未取得视频')
+                    if fallback_active and downloads >= args.max_downloads:
+                        continue
+                    downloads += 1
+                    if candidate.get('platform'):
+                        video = fallback_sources.acquire(candidate, out, deadline)
+                    else:
+                        video, error = backend.download(candidate, out)
+                        if error or not video:
+                            raise ValueError(error or '未取得视频')
                     entry['item']['video'] = video
                     entry['status'] = 'downloaded'
                     checkpoint()
-                prepare_review(entry, out, backend)
-            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                if entry['item']['video'].get('duration', 0) > args.max_duration:
+                    entry.update(status='rejected', reason='素材时长超过上限')
+                else:
+                    prepare_review(entry, out, backend, known_media)
+            except fallback_sources.NETWORK_ERRORS as exc:
                 entry['error'] = str(exc)
+                if fallback_active:
+                    entry['status'] = 'download_failed' if entry['status'] == 'discovered' else 'frames_failed'
             checkpoint()
 
-    unfinished = state['queries'] and state['pages_used'] < (args.max_pages or brand_catalog.DEFAULT_MODEL_PAGE_LIMIT)
+    unfinished = (not fallback_active and state['queries']
+                  and state['pages_used'] < (args.max_pages or brand_catalog.DEFAULT_MODEL_PAGE_LIMIT))
     waiting = review_request(state, out)
     for source_id, entry in state['items'].items():
         if entry['status'] in ('discovered', 'downloaded'):
             failures.append(dict(source_id=source_id, error=entry.get('error') or '等待下载或抽帧'))
     if unfinished:
         failures.append(dict(error='检索页尚未处理完，请沿用目录继续'))
-    status = 'awaiting_review' if waiting else 'incomplete' if failures else 'complete'
     approved = {source_id: entry for source_id, entry in state['items'].items() if entry['status'] == 'approved'}
+    if fallback_active and not approved and not waiting:
+        failures.append(dict(error='备用来源尚无已审核素材，可补充开放下载原件后原目录继续'))
+    status = 'awaiting_review' if waiting else 'incomplete' if failures else 'complete'
     rejected = [dict(source_id=source_id, reason=entry['reason']) for source_id, entry in state['items'].items()
                 if entry['status'] == 'rejected']
     materials = []
@@ -252,19 +382,34 @@ def collect_locked(args, backend, out, target, queue, history):
             if 'revision' in entry and pool.get(source_id, {}).get('status') != 'withdrawn':
                 queue.withdraw(source_id, entry['revision'], result['reason'])
         saved = {entry['source_id']: entry for entry in queue.records()}
-        for source_id, entry in approved.items():
+        for source_id, entry in list(approved.items()):
             stored = saved.get(source_id, {})
+            if not stored and (duplicate := collection_media_duplicate(entry['item'], saved.values())):
+                entry.update(status='rejected', reason='与原帖 ' + duplicate + ' 为同一视频文件')
+                rejected.append(dict(source_id=source_id, reason=entry['reason']))
+                del approved[source_id]
+                checkpoint()
+                continue
             if (stored.get('out_dir') != str(out) or stored.get('status') != 'queued'
                     or not stored.get('collection_only') or stored.get('title') != entry['item']['title']
                     or stored.get('item') != entry['item']):
                 raise ValueError('候选池回读与已审核素材不一致：' + source_id)
             materials.append(candidate_result(stored['item']))
-        lines = ['# 采集素材列表', '', '已入候选池，未发布。', '',
-                 TABLE_HEADER.replace('| 标题 |', '| 视频标题 |'), TABLE_SEPARATOR]
+        if fallback_active and not materials:
+            status = 'incomplete'
+            failures.append(dict(error='备用素材已被候选池去重，待补充原件'))
+        lines = ['# 采集素材列表', '', '已入候选池，未发布。' if materials else '本次无新增素材。', '',
+                 TABLE_HEADER.replace('| 标题 |', '| 视频标题 |').replace('| X 链接 |', '| 来源链接 |'),
+                 TABLE_SEPARATOR]
         lines.extend(render_row(saved[source_id]['item']) for source_id in approved)
         (out / 'REPORT.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
     result = dict(status=status, job_id=state['job_id'], pages_used=state['pages_used'],
                   materials=materials, rejected=rejected, failures=failures, published=0)
+    if 'fallback' in state:
+        result['fallback'] = dict(**state['fallback'], discovery_queries=fallback_queries(target),
+                                  download_failures=[dict(source_id=source_id, error=entry.get('error'))
+                                                     for source_id, entry in state['items'].items()
+                                                     if entry['status'] in ('download_failed', 'frames_failed')])
     if waiting:
         result['review_request'] = waiting
     atomic_json(receipt_path, result)

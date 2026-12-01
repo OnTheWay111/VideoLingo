@@ -117,6 +117,10 @@ def candidate_result(item):
     candidate = item["candidate"]
     question = item.get("discussion_question") or ""
     body = strip_repeated_discussion(item["recommendation"], question)
+    platform = candidate.get("platform", "x")
+    metrics = engagement_counts(item, include_bookmarks=True) if platform == "x" else {
+        key: candidate.get(key) for key in ("likes", "bookmarks", "reposts", "replies")
+    }
     return {
         "source_id": str(candidate["id"]),
         "brand": item["brand"],
@@ -125,7 +129,8 @@ def candidate_result(item):
         "title": item["title"],
         "body": body_with_discussion(body, question, item.get("ai_disclosure") or ""),
         "topics": item["topics"],
-        **engagement_counts(item, include_bookmarks=True),
+        **metrics,
+        "source_platform": platform,
         "source_url": candidate.get("url") or "",
         "video_file": item["video"]["file"],
     }
@@ -142,8 +147,9 @@ def render_row(item, rejected=False):
         title,
         result["body"],
         " ".join(result["topics"]),
-        result["likes"], result["bookmarks"], result["reposts"], result["replies"],
-        "[X 原帖](<%s>)" % result["source_url"] if result["source_url"] else "—",
+        *("未采集" if result[key] is None else result[key] for key in ("likes", "bookmarks", "reposts", "replies")),
+        "[%s](<%s>)" % ("X 原帖" if result["source_platform"] == "x" else result["source_platform"],
+                         result["source_url"]) if result["source_url"] else "—",
     ]
     if rejected:
         cells.append(item["reason"])

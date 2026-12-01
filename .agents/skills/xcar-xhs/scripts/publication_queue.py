@@ -9,7 +9,8 @@ import json
 import os
 from pathlib import Path
 
-from content_policy import content_duplicate, content_identity, engagement_rejection_reason
+from content_policy import (collection_source_rejection, content_duplicate, content_identity,
+                            engagement_rejection_reason)
 from publish_history import locked_history
 from publication_runtime import atomic_json
 from candidate_review import validate_collection_review, validate_review, validate_publication_review, file_digest
@@ -60,6 +61,16 @@ def write_queue(handle, data):
     atomic_json(handle.name, data)
 
 
+def collection_media_duplicate(item, entries):
+    digest = (item.get('verification') or {}).get('video_sha256')
+    source_id = (item.get('candidate') or {}).get('id')
+    if not digest:
+        return None
+    return next((entry['source_id'] for entry in entries
+                 if entry.get('source_id') and entry['source_id'] != source_id
+                 and ((entry.get('item') or {}).get('verification') or {}).get('video_sha256') == digest), None)
+
+
 class PublicationQueue:
     def __init__(self, path=None, history_path=None):
         self.path = (Path(path).expanduser().resolve() if path else default_queue_path(history_path))
@@ -73,9 +84,10 @@ class PublicationQueue:
         collection_revisions = collection_revisions or {}
         items = copy.deepcopy(items)
         for item in items:
-            engagement_reason = engagement_rejection_reason(item)
+            engagement_reason = collection_source_rejection(item) if collected else engagement_rejection_reason(item)
             if engagement_reason:
-                raise ValueError("互动不足，禁止进入候选池：" + engagement_reason)
+                raise ValueError("素材未达到采集门槛：" + engagement_reason if collected
+                                 else "互动不足，禁止进入候选池：" + engagement_reason)
             if collected:
                 validate_collection_review(item)
             else:
@@ -107,6 +119,8 @@ class PublicationQueue:
                     continue
                 if source_id in collection_revisions:
                     raise ValueError('原始素材已从候选池移除：' + source_id)
+                if collected and collection_media_duplicate(item, entries):
+                    continue
                 duplicate = not collected and content_duplicate(
                     content_identity(item), entries, days=None, statuses=WAITING_STATUSES)
                 if duplicate:

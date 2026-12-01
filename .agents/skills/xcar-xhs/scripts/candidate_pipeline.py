@@ -963,6 +963,9 @@ def build_parser():
     parser.add_argument('--brand', help='按品牌和车型采集、审核并保留视频')
     parser.add_argument('--brand-catalog', help='已核实的品牌车型名录 JSON；--out 为品牌任务根目录')
     parser.add_argument('--model', help='采集目标车型；同车型可收多条')
+    parser.add_argument('--collection-source', choices=('auto', 'x', 'alternate'), default='auto',
+                        help='车型采集来源：自动切源、仅 X、或直接使用备用来源')
+    parser.add_argument('--source-file', help='车型采集的备用本地素材清单（JSON 数组）')
     parser.add_argument('--wrc-post', action='append', default=[], help='与简报事件交叉核对的原帖链接')
     parser.add_argument('--wrc-brief', help='已查证的单分站赛段简报 JSON')
     parser.add_argument('--race-league', choices=sorted(LEAGUE_QUERIES))
@@ -1006,6 +1009,11 @@ def main(argv=None):
         parser.error('目标条数不能小于 --min-selected（默认 3）；页数、下载和时间预算必须为正且下载预算至少 3')
     if args.max_duration <= 0 or args.min_likes < 0 or args.min_reposts < 0 or args.limit < 1 or args.delay < 0:
         parser.error('时长/页大小必须为正；互动门槛和延迟不能为负')
+    brand_mode = args.brand or args.brand_catalog
+    if (args.collection_source != 'auto' or args.source_file) and not brand_mode:
+        parser.error('--collection-source 和 --source-file 仅用于品牌车型采集')
+    if args.collection_source == 'x' and args.source_file:
+        parser.error('仅 X 模式不能同时导入备用素材')
     args.auto_topic = args.xiaohongshu = True
     try:
         legacy_review = False

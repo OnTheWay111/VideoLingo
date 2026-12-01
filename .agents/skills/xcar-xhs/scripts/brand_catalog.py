@@ -8,8 +8,8 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from content_policy import (BRAND_SERIES, MIN_TOTAL_ENGAGEMENT, SCORE_RUBRIC, SCORE_THRESHOLD,
-                            engagement_counts, normalize_brand, normalized)
+from content_policy import (BRAND_SERIES, SCORE_RUBRIC, SCORE_THRESHOLD,
+                            collection_source_rejection, normalize_brand, normalized)
 from candidate_review import validate_collection_review
 from finalize import candidate_result
 from mechanism_duplicates import fold
@@ -155,9 +155,9 @@ def coverage(catalog, root, entries):
             if entry['status'] != 'queued':
                 row['reason'] = '同车型已进入发布计划'
                 continue
-            counts = engagement_counts({**item, 'topic_series_id': BRAND_SERIES})
-            if sum(counts.values()) <= MIN_TOTAL_ENGAGEMENT:
-                row['reason'] = '已有候选的四项互动未超过 100'
+            reason = collection_source_rejection({**item, 'topic_series_id': BRAND_SERIES})
+            if reason:
+                row['reason'] = reason
                 continue
             try:
                 if entry.get("collection_only"):
@@ -168,9 +168,12 @@ def coverage(catalog, root, entries):
                 row['reason'] = str(exc)
                 continue
             origin = 'this_job' if entry.get('out_dir') in (str(out), str(out / 'collection')) else 'existing_pool'
-            result = candidate_result(item)
-            row.update(status='queued', origin=origin, source_url=item['candidate'].get('url'),
-                       video=item['video']['file'], engagement=counts, total_engagement=sum(counts.values()),
+            result = candidate_result({**item, 'topic_series_id': BRAND_SERIES})
+            counts = {key: result[key] for key in ('likes', 'replies', 'reposts', 'bookmarks')}
+            known = [value for value in counts.values() if value is not None]
+            row.update(status='queued', origin=origin, source_url=result['source_url'],
+                       source_platform=result['source_platform'], video=item['video']['file'],
+                       engagement=counts, total_engagement=sum(known) if known else None,
                        title=result['title'], body=result['body'], topics=result['topics'])
             row.pop('reason', None)
             break
