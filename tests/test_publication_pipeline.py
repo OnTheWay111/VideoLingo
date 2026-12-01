@@ -59,8 +59,11 @@ def test_click_journal_precedes_mouse_and_response_loss(tmp_path, setup_plan):
     session.before_submit = lambda: journal.write('submitting', plan, tmp_path)
     session.publish_backend_node = lambda name: 42
     def call(method, params=None):
-        if method == 'DOM.getBoxModel':
-            return {'model': {'content': [0, 0, 1, 0, 1, 1, 0, 1]}}
+        if method == 'DOM.resolveNode':
+            return {'object': {'objectId': 'node-42'}}
+        if method == 'Runtime.callFunctionOn':
+            return {'result': {'value': {'x': 0.5, 'y': 0.5, 'width': 1, 'height': 1,
+                                         'hit': True, 'blocker': ''}}}
         if method == 'Input.dispatchMouseEvent':
             assert journal.read()['status'] == 'submitting'
             raise RuntimeError('CDP response lost')

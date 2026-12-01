@@ -462,6 +462,14 @@ class ChromeSession:
             return {present: true, on};
         })()""")
 
+    def input_click(self, x, y):
+        """在视口坐标发送真实鼠标按下和释放。"""
+        for event_type in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent", {
+                "type": event_type, "x": x, "y": y,
+                "button": "left", "clickCount": 1,
+            })
+
     def click_element_center(self, element_expression):
         """把元素滚动到视口内并发送真实鼠标点击。"""
         point = self.evaluate("""(() => {
@@ -475,12 +483,51 @@ class ChromeSession:
         })()""" % element_expression)
         if not point:
             return False
-        for event_type in ("mousePressed", "mouseReleased"):
-            self.call("Input.dispatchMouseEvent", {
-                "type": event_type, "x": point["x"], "y": point["y"],
-                "button": "left", "clickCount": 1,
-            })
+        self.input_click(point["x"], point["y"])
         return True
+
+    def dismiss_guides(self):
+        """关闭可能遮挡发布按钮的新手引导或浮层。"""
+        return self.evaluate("""(() => {
+            const labels = ['我知道了', '知道了', '跳过', '我知道了，开始发布'];
+            let closed = false;
+            for (const element of document.querySelectorAll(
+                    'button, [role=button], .d-button, [class*=close], [class*=Close]')) {
+                if (!element.getClientRects().length) continue;
+                const text = (element.innerText || '').trim();
+                if (!labels.includes(text)) continue;
+                element.click();
+                closed = true;
+            }
+            return closed;
+        })()""")
+
+    def publish_click_point(self, backend_node):
+        """在视口坐标定位发布按钮，并确认点击点确实命中按钮而不是遮罩。"""
+        object_id = (self.call("DOM.resolveNode", {"backendNodeId": backend_node})
+                     .get("object", {}).get("objectId"))
+        if not object_id:
+            return None
+        return self.call("Runtime.callFunctionOn", {
+            "objectId": object_id,
+            "functionDeclaration": """function () {
+                this.scrollIntoView({block: 'center', inline: 'center'});
+                const rect = this.getBoundingClientRect();
+                const x = rect.x + rect.width / 2;
+                const y = rect.y + rect.height / 2;
+                const hit = document.elementFromPoint(x, y);
+                const root = this.getRootNode ? this.getRootNode() : null;
+                const host = root && root.host;
+                // 按钮可能位于自定义元素（如 xhs-publish-btn）的 Shadow DOM 内，
+                // elementFromPoint 只会返回宿主节点，需要一并视为命中。
+                const inside = Boolean(hit) && (hit === this || this.contains(hit)
+                    || (host && (host === hit || hit.contains(host))));
+                return {x: x, y: y, width: rect.width, height: rect.height,
+                        blocker: hit ? (hit.tagName + '|' + String(hit.className || '').slice(0, 80)) : '',
+                        hit: inside};
+            }""",
+            "returnByValue": True,
+        }).get("result", {}).get("value")
 
     def enable_pk_cover(self):
         """打开 PK 封面开关，让平台自动挑选更优封面；返回是否确认已开启。"""
@@ -514,11 +561,17 @@ class ChromeSession:
         backend_node = self.publish_backend_node(button_name)
         if not backend_node:
             raise RuntimeError("按钮不可用：%s" % button_name)
-        self.call("DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend_node})
-        model = self.call("DOM.getBoxModel", {"backendNodeId": backend_node}).get("model", {})
-        quad = model["content"]
-        x = sum(quad[index] for index in (0, 2, 4, 6)) / 4
-        y = sum(quad[index] for index in (1, 3, 5, 7)) / 4
+        point = self.publish_click_point(backend_node)
+        for _ in range(3):
+            if point and point.get("hit"):
+                break
+            self.dismiss_guides()
+            time.sleep(0.4)
+            point = self.publish_click_point(backend_node)
+        if not point or not point.get("hit"):
+            # 命中遮罩时直接失败，不写 submitting 日志，避免被误记为待确认。
+            raise RuntimeError("发布按钮被遮挡，未执行提交：%s"
+                               % ((point or {}).get("blocker") or "无法定位按钮"))
         # 落盘后才发送事件；响应丢失也按结果待确认处理。
         if self.before_submit:
             self.before_submit()
@@ -526,12 +579,7 @@ class ChromeSession:
             self.publish_clicked = True
         else:
             self.draft_clicked = True
-        self.call("Input.dispatchMouseEvent", {
-            "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1,
-        })
-        self.call("Input.dispatchMouseEvent", {
-            "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1,
-        })
+        self.input_click(point["x"], point["y"])
 
     def prepare_plan(self, out_dir, plan, action="publish"):
         if not plan.get("brand_topic"):
@@ -644,7 +692,9 @@ class ChromeSession:
         self.publish_clicked = False
         self.prepare_plan(out_dir, plan)
         self.click_publish()
-        deadline = time.time() + 60
+        start = time.time()
+        deadline = start + 60
+        retried = False
         state = self.page_state()
         while time.time() < deadline:
             state = self.page_state()
@@ -659,6 +709,19 @@ class ChromeSession:
                 except Exception:
                     pass
                 return result
+            # 首屏可能被刚出现的 PK 封面引导浮层拦截；仍在编辑页说明未提交，可再点一次。
+            if not retried and time.time() - start > 8 and self.editor_present():
+                self.dismiss_guides()
+                time.sleep(0.6)
+                try:
+                    self.click_publish()
+                except RuntimeError:
+                    pass
+                retried = True
+                try:
+                    self.screenshot(Path(out_dir) / "browser" / ("%s_retry.png" % plan["source_id"]))
+                except Exception:
+                    pass
             time.sleep(2)
         after = Path(out_dir) / "browser" / ("%s_unconfirmed.png" % plan["source_id"])
         self.screenshot(after)

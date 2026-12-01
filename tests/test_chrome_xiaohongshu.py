@@ -129,8 +129,11 @@ def test_click_publish_tracks_actual_click_for_unconfirmed_recovery():
 
     def fake_call(method, params=None):
         calls.append((method, params))
-        if method == "DOM.getBoxModel":
-            return {"model": {"content": [100, 200, 120, 200, 120, 220, 100, 220]}}
+        if method == "DOM.resolveNode":
+            return {"object": {"objectId": "node-42"}}
+        if method == "Runtime.callFunctionOn":
+            return {"result": {"value": {"x": 110, "y": 210, "width": 20, "height": 20,
+                                         "hit": True, "blocker": ""}}}
         return {}
 
     session.call = fake_call
@@ -139,6 +142,32 @@ def test_click_publish_tracks_actual_click_for_unconfirmed_recovery():
     assert session.publish_clicked is True
     assert [method for method, _ in calls][-2:] == [
         "Input.dispatchMouseEvent", "Input.dispatchMouseEvent"]
+    assert calls[-1][1]["x"] == 110 and calls[-1][1]["y"] == 210
+
+
+def test_click_publish_refuses_covered_button():
+    session = chrome.ChromeSession(headless=True)
+    session.publish_backend_node = lambda button_name="发布": 42
+    submitted = []
+    calls = []
+
+    def fake_call(method, params=None):
+        calls.append(method)
+        if method == "DOM.resolveNode":
+            return {"object": {"objectId": "node-42"}}
+        if method == "Runtime.callFunctionOn":
+            return {"result": {"value": {"x": 110, "y": 210, "width": 20, "height": 20,
+                                         "hit": False, "blocker": "DIV|pk-cover-guide"}}}
+        return {}
+
+    session.call = fake_call
+    session.before_submit = lambda: submitted.append(True)
+
+    with pytest.raises(RuntimeError, match="被遮挡"):
+        session.click_publish()
+
+    assert submitted == []
+    assert "Input.dispatchMouseEvent" not in calls
 
 
 def test_failed_resolution_releases_unconfirmed_record(tmp_path):
