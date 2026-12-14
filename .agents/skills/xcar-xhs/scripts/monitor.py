@@ -229,7 +229,7 @@ class MonitorData:
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return {"source_id": source_id, "folder": str(folder)}
 
-    def snapshot(self, day=None, brand=None):
+    def snapshot(self, day=None, brand=None, *, include_tasks=True):
         selected_day = day or datetime.datetime.now(TIMEZONE).date().isoformat()
         datetime.date.fromisoformat(selected_day)
         errors = []
@@ -252,12 +252,13 @@ class MonitorData:
         except (OSError, ValueError) as exc:
             events = []
             errors.append("业务事件账本读取失败：" + str(exc))
-        try:
-            registry = read_registry(self.history_file.with_name("candidate_jobs.json"))
-            jobs = registry.get("jobs") or {}
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            jobs = {}
-            errors.append("候选任务读取失败：" + str(exc))
+        if include_tasks:
+            try:
+                registry = read_registry(self.history_file.with_name("candidate_jobs.json"))
+                jobs = registry.get("jobs") or {}
+            except (OSError, ValueError) as exc:
+                jobs = {}
+                errors.append("候选任务读取失败：" + str(exc))
 
         day_usage = [row for row in usage if local_date(row.get("completed_at")) == selected_day]
         usage_by_job = {}
@@ -299,7 +300,7 @@ class MonitorData:
                 "brand": brand_summary["brand"] if brand_summary else "未找到品牌",
                 "items": detail_items,
             }
-        return {
+        snapshot = {
             "date": selected_day,
             "timezone": "Asia/Shanghai",
             "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
@@ -324,17 +325,24 @@ class MonitorData:
                 for flow, stages in FLOW_STAGES.items()
             },
             "token": token,
-            "active_tasks": self._active_tasks(jobs, queue, events),
             "brand_stats": brand_rows,
             "brand_detail": brand_detail,
             "pending_pool_items": [pool_item_view(row) for row in pending_pool],
             "candidate_items": [item_view(row, "candidate", usage_by_job) for row in candidates],
             "published_items": [item_view(row, "publish", usage_by_job) for row in published],
         }
+        if include_tasks:
+            snapshot["active_tasks"] = self._active_tasks(jobs, queue, events)
+        return snapshot
 
     def _active_tasks(self, jobs, queue, events):
         tasks = []
         terminal = {"complete", "cancelled"}
+        completed_by_job = {}
+        for row in events:
+            if row.get("status") not in ("failed", "blocked"):
+                key = str(row.get("job_id") or "")
+                completed_by_job.setdefault(key, set()).add(row.get("stage"))
         for job_id, job in jobs.items():
             if job.get("status") in terminal:
                 continue
@@ -350,8 +358,7 @@ class MonitorData:
                       "visual_fact_review" if status == "awaiting_review" else \
                       "download_frames" if counts.get("downloaded") or counts.get("downloading") else \
                       "search_filter"
-            task_events = [row for row in events if str(row.get("job_id") or "") == str(job_id)]
-            completed = {row.get("stage") for row in task_events if row.get("status") not in ("failed", "blocked")}
+            completed = completed_by_job.get(str(job_id), ())
             plan = job.get("plan") or checkpoint.get("plan") or {}
             tasks.append({
                 "id": str(job_id), "flow": "candidate", "status": status,
@@ -443,8 +450,10 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/overview":
             try:
                 query = parse_qs(parsed.query)
-                self.send_json(self.data.snapshot(query.get("date", [None])[0],
-                                                  query.get("brand", [None])[0]))
+                self.send_json(self.data.snapshot(
+                    query.get("date", [None])[0], query.get("brand", [None])[0],
+                    include_tasks=query.get("include_tasks", ["1"])[0] != "0",
+                ))
             except (OSError, ValueError) as exc:
                 self.send_json({"error": str(exc)}, 400)
             return

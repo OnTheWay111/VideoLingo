@@ -81,6 +81,35 @@ def test_snapshot_uses_shanghai_day_and_real_records(tmp_path):
     }
 
 
+def test_page_snapshot_skips_job_registry_and_preserves_statistics(tmp_path, monkeypatch):
+    data = MonitorData(tmp_path / 'queue.json', tmp_path / 'history.jsonl',
+                       tmp_path / 'events.jsonl', tmp_path / 'usage.jsonl')
+    write_json(data.queue_file, {'entries': [{'status': 'planned', 'brand': 'BMW',
+                                            'enqueued_at': '2026-11-16T01:00:00Z'}]})
+    full = data.snapshot('2026-11-16', 'bmw')
+    assert full.pop('active_tasks')
+    monkeypatch.setattr('monitor.read_registry', lambda path: pytest.fail('页面不应读取候选任务'))
+    page = data.snapshot('2026-11-16', 'bmw', include_tasks=False)
+    for snapshot in (full, page):
+        snapshot.pop('generated_at')
+    assert page == full
+
+
+def test_active_tasks_group_events_in_one_pass():
+    jobs = {'a': {}, 'b': {}, 'c': {'status': 'complete'}}
+    events = iter([
+        {'job_id': 'a', 'stage': 'search_filter'},
+        {'job_id': 'b', 'stage': 'download_frames'},
+        {'job_id': 'b', 'stage': 'download_frames'},
+        {'job_id': 'a', 'stage': 'download_frames', 'status': 'failed'},
+        {'job_id': 'b', 'stage': 'search_filter', 'status': 'blocked'},
+    ])
+    tasks = MonitorData()._active_tasks(jobs, [], events)
+    assert {task['id']: task['completed_stages'] for task in tasks} == {
+        'a': ['search_filter'], 'b': ['download_frames'],
+    }
+
+
 def test_open_candidate_directory_only_allows_waiting_queue_entry(tmp_path):
     folder = tmp_path / 'finder-output'
     folder.mkdir()
@@ -148,6 +177,7 @@ def test_monitor_page_replaces_active_tasks_with_brand_statistics():
     html = (Path(__file__).parents[1] / 'docs/design/xcar-monitor/index.html').read_text()
 
     assert '执行中的任务' not in html
+    assert 'include_tasks=0' in html
     assert '当日业务环节' not in html
     assert 'Token 分阶段' not in html
     assert 'renderFlow' not in html

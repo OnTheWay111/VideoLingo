@@ -75,7 +75,7 @@ def wait_until_ready(timeout=10):
     last_error = None
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen("http://127.0.0.1:8769/api/overview", timeout=1) as response:
+            with urllib.request.urlopen("http://127.0.0.1:8769/api/overview?include_tasks=0", timeout=1) as response:
                 if response.status == 200:
                     return True
         except OSError as exc:

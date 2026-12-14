@@ -413,7 +413,7 @@ python3 .agents/skills/xcar-xhs/scripts/note_metrics.py record \
 
 ## 本地运营监控与 Token 用量
 
-监控页读取候选池、发布历史、候选任务和业务事件；不会触发搜索、审核、入池或发布。候选池区域分别展示可发布和保留数量，每条标明状态、标题、正文、话题、X 点赞/评论/转发和原帖链接；“打开目录”只会在 macOS Finder 中打开该候选记录已有的 `out_dir`，不会接受任意磁盘路径：
+监控页通过 `/api/overview?include_tasks=0` 读取候选池、发布历史、业务事件和 Token 用量，跳过候选任务登记表和任务回执。默认的 `/api/overview` 和命令行快照仍返回 `active_tasks`。监控页不会触发搜索、审核、入池或发布。候选池区域分别展示可发布和保留数量，每条标明状态、标题、正文、话题、X 点赞/评论/转发和原帖链接；“打开目录”只会在 macOS Finder 中打开该候选记录已有的 `out_dir`，不会接受任意磁盘路径：
 
 ```bash
 python3 .agents/skills/xcar-xhs/scripts/monitor.py
