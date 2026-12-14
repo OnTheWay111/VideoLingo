@@ -24,11 +24,11 @@ def enqueue_finalized(out_dir, history, queue=None):
     records = latest_records(history.records())
     candidates, skipped = [], []
     for item in items:
-        validate_content(item)
         source_id = str(item['candidate']['id'])
         if history.check(source_id=source_id):
             skipped.append({'source_id': source_id, 'reason': '已发布或待确认'})
             continue
+        validate_content(item)
         duplicate = content_duplicate(content_identity(item), records, statuses=ACTIVE_STATUSES)
         if duplicate:
             raise ValueError('近期内容重复：' + duplicate['reason'])

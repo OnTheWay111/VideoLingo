@@ -96,7 +96,7 @@
 
 常规任务默认累计最多 12 个成功返回的搜索页（含有效空页）、15 次下载尝试。搜索失败时回执为 `blocked`，保留错误原因、原查询和游标，不扣页预算；恢复后以相同参数运行同一任务目录即可重试。每次调用执行时间预算 600 秒，在操作边界检查并限制网络/下载子操作超时，登录初始化等底层操作也可能占用额外时间。审核等待不计入下一次调用预算。定稿时因并发去重出现新缺口会返回 `needs_candidates`，再运行同目录自动递补。预算不足时显式提高 `--max-pages` / `--max-downloads`，继续同目录；不要换目录重复生产。目标数和检索筛选条件在任务创建时固定，恢复时沿用；增加预算不会清空已经消耗的计数。`--query` 可增加同系列检索词；仍不足三条只报告缺口，不能降低标准。
 
-常规和品牌任务的 `duration_skipped` 统计下载前已知超时长的原帖。只有全部视频的 `duration_millis` 都明确超过上限才跳过，等于上限或时长不明仍可下载并实测。常规任务的 `media_duplicates_skipped` 统计抽帧前命中已入池或本批已通过视频哈希的原帖。同批相同文件尚待审核时只交接一条，保留其余原帖和下载结果，首帖未通过时可再审核。
+常规和品牌任务的 `duration_skipped` 统计下载前已知超时长的原帖。只有全部视频的 `duration_millis` 都明确超过上限才跳过，等于上限或时长不明仍可下载并实测。常规任务的 `media_duplicates_skipped` 统计审核抽帧前命中永久指纹库、候选池或本批已通过视频哈希的原帖。同批相同文件尚待审核时只交接一条，保留其余原帖和下载结果，首帖未通过时可再审核。
 
 品牌逐车型采集的 `--max-downloads` 按单次调用计算，回执 `downloads_this_run` 记录本次尝试次数，`download_failures` 列出下载或抽帧失败的原帖。预算内已取得的素材优先审核。若回执仍列出等待下载或抽帧的条目，去掉 `--review-file` 在原目录续跑。失败项仅在显式重试或另行提供替换原件时重试。
 
@@ -141,7 +141,7 @@ python3 .agents/skills/xcar-xhs/scripts/candidate_pipeline.py \
   --source-file work/品牌/source-files.json
 ```
 
-`--source-file` 会直接启用备用来源。可用 `--collection-source alternate` 跳过 X，或在 X 恢复后用 `--collection-source x` 续查原 X 游标。用 `--retry-failed` 重试备用来源错误。对 `awaiting_review` 仍用 `--review-file` 恢复审核，入池须回读标题、正文、话题及视频文件。没有通过审核的实车文件时回执为 `incomplete`。现有 X 品牌互动门槛保持四项合计严格大于 100。已取得素材按来源 ID 及已记录的文件 SHA256 去重，平台转码后文件不同的情况仍由 Agent 比对画面。备用素材入池后仍处于保留状态。
+`--source-file` 会直接启用备用来源。可用 `--collection-source alternate` 跳过 X，或在 X 恢复后用 `--collection-source x` 续查原 X 游标。用 `--retry-failed` 重试备用来源错误。对 `awaiting_review` 仍用 `--review-file` 恢复审核，入池须回读标题、正文、话题及视频文件。没有通过审核的实车文件时回执为 `incomplete`。现有 X 品牌互动门槛保持四项合计严格大于 100。已取得素材按来源 ID 和文件 SHA256 去重。常规与品牌审核出现 `similar_published` 时，按[已发布视频指纹与本地清理](../SKILL.md#已发布视频指纹与本地清理)核对历史画面，通过前在同级 `distinct_evidence` 写明区别。备用素材入池后仍处于保留状态。
 
 平台接口参考：[YouTube 搜索](https://developers.google.com/youtube/data/reference/rest/v3/search/list) · [PeerTube 下载](https://docs.joinpeertube.org/use/watch-video#download-a-video) · [Vimeo 下载](https://help.vimeo.com/hc/en-us/articles/12426502581265-How-to-download-a-video-on-Vimeo)。
 

@@ -30,6 +30,7 @@ from query_schedule import YIELD_VERSION, narrow_mechanism_query, prior_query_yi
 from publish_history import PublishedHistory, default_history_path, locked_history, ACTIVE_STATUSES
 from mechanism_duplicates import match_recent_mechanism, recent_mechanisms
 from monitor_telemetry import record_event
+from media_fingerprints import published_media, read_index, require_distinct_review, similar_video
 from topic_planner import build_topic_plan, PILLARS, NEGATIVE_FILTERS, series_queries, reserved_source_ids
 from topic_policy import color_only_match, forbidden_topic_match
 from race_humor import (brief_candidate_matches, brief_queries, rotate_brief_family, LEAGUE_QUERIES, interview_queries, wrc_archive_reason, wrc_clip_rank, predownload_reason, RACE_FIELDS, RACE_TERMS, SERIES_ID as RACE_HUMOR, caption_incident,
@@ -313,6 +314,8 @@ def review_request(state, out):
                              'fact_evidence': '',
                              'series_evidence': '', 'score_reasons': {}},
         }
+        if entry.get('similar_published'):
+            requests[source_id].update(similar_published=entry['similar_published'], distinct_evidence='')
         if state['plan'].get('brand_target'):
             requests[source_id]['publish']['first_year'] = state['plan']['brand_target']['first_year']
             requests[source_id]['series_question'] = '画面中哪些特征与名录来源能确认指定车型？'
@@ -363,6 +366,7 @@ def apply_reviews(state, path, out, registry):
             continue
         if result.get('decision') != 'approved':
             raise ValueError('审核 decision 必须为 approved、rejected 或 pending')
+        evidence = require_distinct_review(entry, result)
         content_file = out / '.review-content.json'
         atomic_json(content_file, {source_id: result.get('publish', {})})
         content = load_publish(content_file)
@@ -378,7 +382,7 @@ def apply_reviews(state, path, out, registry):
         approved = copy.deepcopy(item)
         apply_publish_content([approved], content)
         approved['verification'] = {**result.get('verification', {}), 'status': 'approved',
-                                    'video_sha256': result['video_sha256']}
+                                    'video_sha256': result['video_sha256'], **evidence}
         item_series = entry.get('series_id') or state['plan'].get('series_id')
         approved.update(topic_pillar=series_pillar(item_series) or state['plan']['pillar'],
                         topic_series_id=item_series,
@@ -417,9 +421,11 @@ def apply_reviews(state, path, out, registry):
                      path=Path(state['history_file']).with_name('monitor_events.jsonl'))
 
 
-def queue_media(queued):
-    return {digest: row['source_id'] for row in queued
-            if (digest := ((row.get('item') or {}).get('verification') or {}).get('video_sha256'))}
+def queue_media(queued, fingerprints):
+    known = {digest: row['source_id'] for row in queued
+             if (digest := ((row.get('item') or {}).get('verification') or {}).get('video_sha256'))}
+    known.update(published_media(fingerprints))
+    return known
 
 
 def reconcile_approved(state, history, queue):
@@ -429,7 +435,7 @@ def reconcile_approved(state, history, queue):
     approved = sorted((e for e in state['items'].values() if e['status'] == 'approved'),
                       key=lambda e: candidate_sort_key(e['item']))
     events = race_index(records, queued, []) if any(e['item'].get('topic_series_id') == RACE_HUMOR for e in approved) else {}
-    known_media = queue_media(queued)
+    known_media = queue_media(queued, read_index(history.path))
     for entry in approved:
         item = entry['item']
         source_id = str(item['candidate']['id'])
@@ -811,7 +817,8 @@ def run_pipeline(args, backend=None):
                     candidates.sort(key=lambda e: not e.get('race_query', '').startswith('wrc-post:'))
                 if candidates:
                     # 每次准备补足目标所需的审核任务，然后交给 Agent。
-                    known_media = queue_media(queued)
+                    fingerprints = read_index(history.path)
+                    known_media = queue_media(queued, fingerprints)
                     known_media.update({e['video_sha256']: sid for sid, e in state['items'].items()
                                         if e['status'] == 'approved' and e.get('video_sha256')})
                     pending_media = set()
@@ -875,6 +882,7 @@ def run_pipeline(args, backend=None):
                             if digest in pending_media:
                                 # 保留第二个原帖。首帖证据不足时，仍可用它独立审核。
                                 continue
+                            entry['similar_published'] = similar_video(item['video']['file'], fingerprints)
                             item['frames'] = backend.frames(item, out)
                             if not item['frames']:
                                 raise ValueError('抽帧未产出有效图片')

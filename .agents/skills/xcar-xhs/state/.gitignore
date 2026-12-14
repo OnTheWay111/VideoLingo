@@ -1,0 +1,4 @@
+# 本机运营数据和绝对路径仅保存在本机。
+published_media_fingerprints.*
+published_media_cleanup*.json
+published_media_cleanup*.json.*

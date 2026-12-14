@@ -19,6 +19,8 @@ import urllib.request
 from pathlib import Path
 
 from content_policy import strip_preset_ai_disclosure
+from candidate_review import file_digest
+from media_fingerprints import published_media, read_index
 from publication_runtime import SubmissionJournal, execution_lock, atomic_json
 from publication_queue import PublicationQueue
 from publish_history import PublishedHistory, default_history_path, default_draft_history_path
@@ -911,6 +913,9 @@ def run_locked(out_dir, history, profile, headless, only=None, preflight=False, 
             action = plan["action"]
             if action == "publish":
                 ensure_publish_available(history)
+                known = published_media(read_index(history.path))
+                if known and file_digest(plan['video_file']) in known:
+                    raise ValueError('该视频文件已发布，禁止重复上传')
             chrome.publish_clicked = False
             chrome.draft_clicked = False
             journal = SubmissionJournal(history.path)

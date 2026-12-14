@@ -4,12 +4,14 @@
 import argparse
 import datetime
 import json
+import subprocess
 import sys
 import unicodedata
 from urllib.parse import urlsplit
 from pathlib import Path
 from publication_runtime import atomic_json, execution_lock
-from candidate_review import validate_review, validate_publication_review
+from candidate_review import file_digest, validate_review, validate_publication_review
+from media_fingerprints import add_rows, build_row, published_media, read_index
 
 from content_policy import (
     SCORE_THRESHOLD,
@@ -223,8 +225,9 @@ def build_plan(out_dir, tweet_id, history, action="publish", queue=None, now=Non
         candidates = []
         existing_ids = {str(entry['source_id']) for entry in queue.records()}
         for original in manifest.get("downloads", []):
-            if str(original.get('candidate', {}).get('id')) in existing_ids:
-                continue  # 已入池候选直接选取；不从旧 manifest 覆盖或重新入池。
+            source_id = str(original.get('candidate', {}).get('id'))
+            if source_id in existing_ids or history.check(source_id=source_id):
+                continue  # 已发布原件可能已经清理，应在校验历史文件路径前跳过。
             item = prepare_item(original, topic_plan)
             validate_content(item)
             candidate = item["candidate"]
@@ -237,7 +240,10 @@ def build_plan(out_dir, tweet_id, history, action="publish", queue=None, now=Non
             candidates.append(item)
         queue.enqueue(candidates, out_dir)
         latest = ensure_publish_available(history)
-        entry = queue.select(latest, excluded_source_ids={
+        known = published_media(read_index(history.path))
+        duplicates = {e['source_id'] for e in queue.records()
+                      if (e['item'].get('verification') or {}).get('video_sha256') in known}
+        entry = queue.select(latest, excluded_source_ids=duplicates | {
             str(r.get("source_id")) for r in latest_records(history.records())
             if r.get("status") in ACTIVE_STATUSES})
         if not entry:
@@ -258,6 +264,9 @@ def build_plan(out_dir, tweet_id, history, action="publish", queue=None, now=Non
         item['topic_series_episode'] = len(series_records) + 1
     candidate = item["candidate"]
     title, body, topics, video, details = validate_content(item, publication=True)
+    if action == 'publish' and known and file_digest(video) in known:
+        queue.release(entry['source_id'])
+        raise ValueError('该视频文件已发布，已停止生成计划')
     match = history.check(candidate.get("id"), title)
     base = {
         "source_id": str(candidate.get("id")),
@@ -347,7 +356,7 @@ def record_result(out_dir, history, status="published", note_url="", result_url=
     if note_url and record.get("note_url") != note_url:
         record = history.update_note_url(plan["source_id"], note_url)
     queue = queue or PublicationQueue(history_path=history.path)
-    queue.complete(plan["source_id"], status, note_url)
+    completed = queue.complete(plan["source_id"], status, note_url)
     receipt = {
         "status": status,
         "source_id": plan["source_id"],
@@ -358,6 +367,14 @@ def record_result(out_dir, history, status="published", note_url="", result_url=
         "history_file": str(history.path),
         "recorded_at": record["recorded_at"],
     }
+    if status == 'published' and record.get('video_file'):
+        # 已经提交成功。指纹失败只记录告警，维护任务会重试，不能触发重复提交。
+        try:
+            if str(record['source_id']) not in read_index(history.path):
+                add_rows(history.path, [build_row(record, completed)])
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            receipt['fingerprint_error'] = str(exc)
+            print('视频指纹待补录：' + str(exc), file=sys.stderr)
     receipt_path = out_dir / "xiaohongshu_publish_receipt.json"
     receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return receipt

@@ -13,6 +13,7 @@ from content_policy import (collection_source_rejection, content_duplicate, cont
                             engagement_rejection_reason)
 from publish_history import locked_history
 from publication_runtime import atomic_json
+from media_fingerprints import published_media, read_index
 from candidate_review import validate_collection_review, validate_review, validate_publication_review, file_digest
 
 DEFAULT_QUEUE_FILE = Path(__file__).resolve().parents[1] / "state" / "publish_queue.json"
@@ -74,6 +75,14 @@ def collection_media_duplicate(item, entries):
 class PublicationQueue:
     def __init__(self, path=None, history_path=None):
         self.path = (Path(path).expanduser().resolve() if path else default_queue_path(history_path))
+        self.history_path = history_path or self.path.with_name('published_videos.jsonl')
+
+    def check_published_media(self, items):
+        known = published_media(read_index(self.history_path))
+        for item in items:
+            digest = (item.get('verification') or {}).get('video_sha256')
+            if digest in known:
+                raise ValueError('视频文件已发布，原帖 ID：' + known[digest])
 
     def records(self):
         with locked_queue(self.path) as handle:
@@ -96,6 +105,7 @@ class PublicationQueue:
         with locked_queue(self.path, create=True) as handle:
             data = read_queue(handle)
             entries = data["entries"]
+            self.check_published_media(items)
             for item in items:
                 source_id = str((item.get("candidate") or {}).get("id") or "")
                 if not source_id:
@@ -246,6 +256,7 @@ class PublicationQueue:
 
     def update_candidate(self, source_id, item, expected_revision, out_dir):
         validate_review(item)
+        self.check_published_media([item])
         if str((item.get('candidate') or {}).get('id')) != str(source_id):
             raise ValueError('候选 ID 不匹配')
         with locked_queue(self.path, create=True) as handle:

@@ -16,6 +16,7 @@ from finalize import (TABLE_HEADER, TABLE_SEPARATOR, apply_publish_content, cand
                       normalize_publish, render_row)
 from publication_queue import PublicationQueue, collection_media_duplicate
 from publication_runtime import atomic_json
+from media_fingerprints import published_media, read_index, require_distinct_review, similar_video
 from publish_history import PublishedHistory, locked_history, match_record
 from query_schedule import search_text
 
@@ -36,7 +37,7 @@ def collection_target(args):
     raise ValueError('名录没有该车型：' + args.model)
 
 
-def prepare_review(entry, out, backend, known_media):
+def prepare_review(entry, out, backend, known_media, fingerprints):
     item = entry['item']
     path = Path(item['video']['file'])
     if not path.is_file() or not path.stat().st_size:
@@ -47,6 +48,7 @@ def prepare_review(entry, out, backend, known_media):
         entry.update(status='rejected', reason='与原帖 ' + duplicate + ' 为同一视频文件')
         return
     entry['video_sha256'] = digest
+    entry['similar_published'] = similar_video(path, fingerprints)
     item['frames'] = item.get('frames') or backend.frames(item, out)
     if not item['frames']:
         raise ValueError('未取得可供审核的抽帧')
@@ -90,6 +92,7 @@ def review_items(state, review):
                 continue
             if result.get('decision') != 'approved':
                 raise ValueError('审核 decision 必须为 approved、rejected 或 pending')
+            evidence = require_distinct_review(entry, result)
             raw_copy = result.get('publish')
             if not isinstance(raw_copy, dict) or not raw_copy.get('topics'):
                 raise ValueError('必须显式填写话题')
@@ -108,7 +111,7 @@ def review_items(state, review):
             item['topic_series_id'] = BRAND_SERIES
             apply_publish_content([item], content)
             item['verification'] = dict(result.get('verification') or {}, status='approved',
-                                        video_sha256=entry['video_sha256'])
+                                        video_sha256=entry['video_sha256'], **evidence)
             validate_collection_review(item, target)
             item['body'] = candidate_result(item)['body']
             entry.update(status='approved', item=item)
@@ -132,6 +135,8 @@ def review_request(state, out):
                          discussion_question='', file_topic=''),
             verification=dict(presentation='', visual_evidence='', fact_evidence=''),
         )
+        if entry.get('similar_published'):
+            items[source_id].update(similar_published=entry['similar_published'], distinct_evidence='')
     if not items:
         return None
     path = out / 'review_request.json'
@@ -397,6 +402,8 @@ def collect_locked(args, backend, out, target, queue, history):
             digest: source_id for source_id, pooled in pool.items()
             if (digest := (pooled['item'].get('verification') or {}).get('video_sha256'))
         }
+        fingerprints = read_index(history.path)
+        known_media.update(published_media(fingerprints))
         known_media.update({
             entry['video_sha256']: source_id for source_id, entry in state['items'].items()
             if entry.get('video_sha256') and entry['status'] in ('awaiting_review', 'approved')
@@ -429,7 +436,7 @@ def collect_locked(args, backend, out, target, queue, history):
                     entry.update(status='rejected', reason='素材时长超过上限')
                 elif time.monotonic() < deadline:
                     args.operation_timeout = max(1, int(deadline - time.monotonic()))
-                    prepare_review(entry, out, backend, known_media)
+                    prepare_review(entry, out, backend, known_media, fingerprints)
             except fallback_sources.NETWORK_ERRORS as exc:
                 entry['error'] = str(exc)
                 entry['status'] = 'download_failed' if entry['status'] == 'discovered' else 'frames_failed'
@@ -460,6 +467,13 @@ def collect_locked(args, backend, out, target, queue, history):
         records = history.records()
         if any(match_record(records, source_id) for source_id in approved):
             raise ValueError('审核期间有素材进入发布历史，请核对原帖后恢复')
+        known = published_media(read_index(history.path))
+        for source_id, entry in list(approved.items()):
+            if duplicate := known.get(entry['video_sha256']):
+                entry.update(status='rejected', reason='与已发布原帖 ' + duplicate + ' 为同一视频文件')
+                rejected.append(dict(source_id=source_id, reason=entry['reason']))
+                del approved[source_id]
+                checkpoint()
         if approved:
             queue.enqueue([entry['item'] for entry in approved.values()], out, collected=True,
                           collection_revisions=revisions)
