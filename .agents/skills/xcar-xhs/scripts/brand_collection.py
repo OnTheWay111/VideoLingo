@@ -11,7 +11,7 @@ import fallback_sources
 import finder
 from candidate_review import file_digest, validate_collection_review
 from content_policy import (BRAND_SERIES, collection_source_rejection, compact_video_title,
-                            normalized, strip_repeated_discussion)
+                            normalized, overlong_media_reason, strip_repeated_discussion)
 from finalize import (TABLE_HEADER, TABLE_SEPARATOR, apply_publish_content, candidate_result,
                       normalize_publish, render_row)
 from publication_queue import PublicationQueue, collection_media_duplicate
@@ -48,8 +48,8 @@ def prepare_review(entry, out, backend, known_media):
         return
     entry['video_sha256'] = digest
     item['frames'] = item.get('frames') or backend.frames(item, out)
-    if item['candidate'].get('platform') and not item['frames']:
-        raise ValueError('备用素材未取得可供审核的抽帧')
+    if not item['frames']:
+        raise ValueError('未取得可供审核的抽帧')
     known_media[digest] = item['candidate']['id']
     item['candidate'].pop('download_url', None)
     item['candidate'].pop('import_file', None)
@@ -280,6 +280,10 @@ def collect_locked(args, backend, out, target, queue, history):
     if mode != 'x' and (mode == 'alternate' or getattr(args, 'source_file', None)):
         state.setdefault('fallback', dict(trigger='直接使用备用来源', searches={}))
     fallback_active = mode != 'x' and 'fallback' in state
+    if (mode == 'auto' and not getattr(args, 'source_file', None) and state.get('priority_x_started')
+            and state.get('fallback', {}).get('trigger') == '直接使用备用来源'):
+        # 保留早先的导入证据，但不能在断点恢复时将正常的 X 检索切回备用来源。
+        fallback_active = False
     makes = dict(model=target['brand'], aliases=target['brand_aliases'])
 
     def matches(text):
@@ -303,15 +307,32 @@ def collect_locked(args, backend, out, target, queue, history):
                     and (getattr(args, 'retry_failed', False) or old.get('import_file') != candidate['import_file'])):
                 existing.update(status='discovered', item=dict(candidate=candidate))
             return False
+        if reason := overlong_media_reason(candidate, args.max_duration):
+            state['items'][source_id] = dict(status='skipped', duration_skip=True, reason=reason, item=dict(candidate=candidate))
+            return False
         state['items'][source_id] = dict(status='discovered', item=dict(candidate=candidate))
         return True
 
+    page_limit = args.max_pages or brand_catalog.DEFAULT_MODEL_PAGE_LIMIT
+    downloads = 0
+    if getattr(args, 'query', None):
+        # 补充词只入队一次，保留原查询的页码和游标。
+        extra = state.setdefault('extra_queries', [])
+        known = set(brand_catalog.model_plan(target)['queries']) | set(extra)
+        fresh = [q for q in dict.fromkeys(args.query) if q.strip() and q not in known]
+        extra.extend(fresh)
+        state['queries'][:0] = [(q, None, 1) for q in fresh]
+    # 已入池的前序平台原件续跑只回读，不能从第一站重新开始。
+    completed_import = (mode == 'auto' and not getattr(args, 'source_file', None)
+                        and any(e['status'] == 'approved' and e['item']['candidate'].get('platform')
+                                for e in state['items'].values()))
     checkpoint()
     # Existing downloaded media is reviewed first; fresh searches follow the new order.
-    has_pending_media = any(e['status'] in ('discovered', 'downloaded', 'awaiting_review')
+    retry = {'download_failed': 'discovered', 'frames_failed': 'downloaded'} if getattr(args, 'retry_failed', False) else {}
+    has_pending_media = any(e['status'] in ('discovered', 'downloaded', 'awaiting_review') or e['status'] in retry
                             for e in state['items'].values())
     if (mode == 'auto' and not args.review_file and not getattr(args, 'source_file', None)
-            and not has_pending_media):
+            and not has_pending_media and not completed_import):
         discovery = source_discovery(args, state, out, checkpoint)
         if discovery:
             atomic_json(receipt_path, discovery)
@@ -334,13 +355,14 @@ def collect_locked(args, backend, out, target, queue, history):
         failures.extend(dict(source_id=source_id, error=error) for source_id, error in errors.items())
         checkpoint()
     else:
-        page_limit = args.max_pages or brand_catalog.DEFAULT_MODEL_PAGE_LIMIT
         try:
-            while (not has_pending_media and not fallback_active and state['queries'] and state['pages_used'] < page_limit
+            while (not has_pending_media and not completed_import and not fallback_active
+                   and state['queries'] and state['pages_used'] < page_limit
                    and time.monotonic() < deadline):
                 query, cursor, page = state['queries'][0]
                 args.operation_timeout = max(1, int(deadline - time.monotonic()))
                 tweets, following = backend.search(search_text(query, {'since': args.since}), cursor, page, out)
+                added = 0
                 for tweet in tweets:
                     source_id = str(tweet.get('id') or '')
                     if not source_id or source_id in pool or source_id in state['items']:
@@ -349,10 +371,12 @@ def collect_locked(args, backend, out, target, queue, history):
                     if not matches(caption):
                         continue
                     candidate = finder.normalize(tweet, None, [], False)
-                    if candidate:
-                        add_candidate(candidate)
+                    if candidate and add_candidate(candidate):
+                        added += 1
                 state['queries'].pop(0)
-                if following and following != cursor:
+                empty = state.setdefault('empty_pages', {})
+                empty[query] = 0 if added else empty.get(query, 0) + 1
+                if following and following != cursor and empty[query] < 2:
                     state['queries'].append((query, following, page + 1))
                 state['pages_used'] += 1
                 checkpoint()
@@ -364,7 +388,7 @@ def collect_locked(args, backend, out, target, queue, history):
                 checkpoint()
             else:
                 failures.append(dict(error=str(exc)))
-        if fallback_active and not has_pending_media:
+        if fallback_active and (getattr(args, 'source_file', None) or not has_pending_media and not completed_import):
             try:
                 collect_alternates(args, state, add_candidate, matches, deadline, checkpoint)
             except fallback_sources.NETWORK_ERRORS as exc:
@@ -377,11 +401,10 @@ def collect_locked(args, backend, out, target, queue, history):
             entry['video_sha256']: source_id for source_id, entry in state['items'].items()
             if entry.get('video_sha256') and entry['status'] in ('awaiting_review', 'approved')
         })
-        downloads = 0
         for entry in state['items'].values():
-            if getattr(args, 'retry_failed', False):
-                entry['status'] = {'download_failed': 'discovered', 'frames_failed': 'downloaded'}.get(
-                    entry['status'], entry['status'])
+            if entry['status'] in retry:
+                entry['status'] = retry[entry['status']]
+                entry.pop('error', None)
             candidate = entry['item']['candidate']
             if entry['status'] not in ('discovered', 'downloaded'):
                 continue
@@ -390,7 +413,7 @@ def collect_locked(args, backend, out, target, queue, history):
             args.operation_timeout = max(1, int(deadline - time.monotonic()))
             try:
                 if entry['status'] == 'discovered':
-                    if fallback_active and downloads >= args.max_downloads:
+                    if downloads >= args.max_downloads:
                         continue
                     downloads += 1
                     if candidate.get('platform'):
@@ -404,16 +427,16 @@ def collect_locked(args, backend, out, target, queue, history):
                     checkpoint()
                 if entry['item']['video'].get('duration', 0) > args.max_duration:
                     entry.update(status='rejected', reason='素材时长超过上限')
-                else:
+                elif time.monotonic() < deadline:
+                    args.operation_timeout = max(1, int(deadline - time.monotonic()))
                     prepare_review(entry, out, backend, known_media)
             except fallback_sources.NETWORK_ERRORS as exc:
                 entry['error'] = str(exc)
-                if fallback_active:
-                    entry['status'] = 'download_failed' if entry['status'] == 'discovered' else 'frames_failed'
+                entry['status'] = 'download_failed' if entry['status'] == 'discovered' else 'frames_failed'
             checkpoint()
 
-    unfinished = (not has_pending_media and not fallback_active and state['queries']
-                  and state['pages_used'] < (args.max_pages or brand_catalog.DEFAULT_MODEL_PAGE_LIMIT))
+    unfinished = (not completed_import and not fallback_active and state['queries']
+                  and state['pages_used'] < page_limit and (mode == 'x' or state.get('priority_x_started')))
     waiting = review_request(state, out)
     for source_id, entry in state['items'].items():
         if entry['status'] in ('discovered', 'downloaded'):
@@ -421,6 +444,10 @@ def collect_locked(args, backend, out, target, queue, history):
     if unfinished:
         failures.append(dict(error='检索页尚未处理完，请沿用目录继续'))
     approved = {source_id: entry for source_id, entry in state['items'].items() if entry['status'] == 'approved'}
+    retryable = [dict(source_id=sid, error=entry.get('error')) for sid, entry in state['items'].items()
+                 if entry['status'] in ('download_failed', 'frames_failed')]
+    if retryable and not approved and not waiting:
+        failures.append(dict(error='下载或抽帧失败，可用 --retry-failed 续跑'))
     if fallback_active and not approved and not waiting:
         failures.append(dict(error='备用来源尚无已审核素材，可补充开放下载原件后原目录继续'))
     status = 'awaiting_review' if waiting else 'incomplete' if failures else 'complete'
@@ -433,14 +460,15 @@ def collect_locked(args, backend, out, target, queue, history):
         records = history.records()
         if any(match_record(records, source_id) for source_id in approved):
             raise ValueError('审核期间有素材进入发布历史，请核对原帖后恢复')
-        queue.enqueue([entry['item'] for entry in approved.values()], out, collected=True,
-                      collection_revisions=revisions)
+        if approved:
+            queue.enqueue([entry['item'] for entry in approved.values()], out, collected=True,
+                          collection_revisions=revisions)
         for result in rejected:
             source_id = result['source_id']
             entry = state['items'][source_id]
             if 'revision' in entry and pool.get(source_id, {}).get('status') != 'withdrawn':
                 queue.withdraw(source_id, entry['revision'], result['reason'])
-        saved = {entry['source_id']: entry for entry in queue.records()}
+        saved = {entry['source_id']: entry for entry in queue.records()} if approved else {}
         for source_id, entry in list(approved.items()):
             stored = saved.get(source_id, {})
             if not stored and (duplicate := collection_media_duplicate(entry['item'], saved.values())):
@@ -454,9 +482,12 @@ def collect_locked(args, backend, out, target, queue, history):
                     or stored.get('item') != entry['item']):
                 raise ValueError('候选池回读与已审核素材不一致：' + source_id)
             materials.append(candidate_result(stored['item']))
-        if fallback_active and not materials:
-            status = 'incomplete'
-            failures.append(dict(error='备用素材已被候选池去重，待补充原件'))
+        if not materials:
+            if fallback_active:
+                status = 'incomplete'
+                failures.append(dict(error='备用素材已被候选池去重，待补充原件'))
+            else:
+                status = 'budget_exhausted' if state['pages_used'] >= page_limit else 'exhausted'
         lines = ['# 采集素材列表', '', '已入候选池，未发布。' if materials else '本次无新增素材。', '',
                  TABLE_HEADER.replace('| 标题 |', '| 视频标题 |').replace('| X 链接 |', '| 来源链接 |'),
                  TABLE_SEPARATOR]
@@ -464,12 +495,16 @@ def collect_locked(args, backend, out, target, queue, history):
         (out / 'REPORT.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
     result = dict(status=status, job_id=state['job_id'], source_order=list(SOURCE_ORDER),
                   source_discovery=state.get('source_discovery', {}), pages_used=state['pages_used'],
-                  materials=materials, rejected=rejected, failures=failures, published=0)
+                  materials=materials, rejected=rejected, failures=failures, published=0,
+                  page_limit=page_limit, download_failures=retryable, downloads_this_run=downloads,
+                  duration_skipped=sum('duration_skip' in e for e in state['items'].values()))
+    if status == 'budget_exhausted':
+        result.update(budget='search_pages', error='已达到该车型搜索页上限，未选到合格素材')
+    elif status == 'exhausted':
+        result['error'] = '该车型检索式及游标已用尽，可追加 --query 继续'
     if 'fallback' in state:
         result['fallback'] = dict(**state['fallback'], discovery_queries=fallback_queries(target),
-                                  download_failures=[dict(source_id=source_id, error=entry.get('error'))
-                                                     for source_id, entry in state['items'].items()
-                                                     if entry['status'] in ('download_failed', 'frames_failed')])
+                                  download_failures=retryable)
     if waiting:
         result['review_request'] = waiting
     atomic_json(receipt_path, result)

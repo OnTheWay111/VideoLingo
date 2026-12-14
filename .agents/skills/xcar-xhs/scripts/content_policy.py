@@ -41,6 +41,16 @@ def _count(value):
         return 0
 
 
+def overlong_media_reason(candidate, max_duration):
+    """只在所有视频都明确超限时提前过滤。缺失、异常和混合时长保留实测。"""
+    media = candidate.get('media') or []
+    if max_duration > 0 and media and all(
+            isinstance(m, dict) and isinstance(m.get('duration_millis'), (int, float))
+            and max_duration * 1000 < m['duration_millis'] < math.inf for m in media):
+        return '原帖视频时长均超过 %g 秒，下载前跳过' % max_duration
+    return ''
+
+
 def engagement_counts(item, *, include_bookmarks=False):
     """兼容旧候选的三项口径；品牌车型任务另计 X 收藏。"""
     candidate = item.get("candidate") if isinstance(item, dict) else None

@@ -356,3 +356,69 @@ def completed_priority_discovery(monkeypatch):
     # These tests isolate the downstream collection/review path.
     # Real ordered discovery is exercised in test_collection_source_order.py.
     monkeypatch.setattr('brand_collection.source_discovery', lambda *args: None)
+
+
+def test_collection_x_download_limit_and_explicit_frame_retry(tmp_path):
+    args = args_for(tmp_path, brand='Test Motors', model='Echo', brand_catalog=None,
+                    collection_source='x', max_pages=1, max_downloads=3)
+    posts = [video(i, 'Test Motors Echo', 200) for i in range(1, 6)]
+    posts[0]['media'][0]['duration_millis'] = 301000
+    backend = FakeBackend([(posts, None)])
+    frames = backend.frames
+    backend.frames = lambda *args: []
+    result = pipeline.collect_model(args, backend)
+    assert result['status'] == 'incomplete' and result['duration_skipped'] == 1
+    assert backend.downloads == ['2', '3', '4'] and len(result['download_failures']) == 3
+    backend.frames = frames
+    result = pipeline.collect_model(args, backend)
+    assert backend.frame_calls == ['5'] and result['status'] == 'awaiting_review'
+    args.retry_failed = True
+    result = pipeline.collect_model(args, backend)
+    assert backend.frame_calls == ['5', '2', '3', '4']
+    assert backend.downloads == ['2', '3', '4', '5'] and len(backend.searches) == 1
+    assert set(json.loads(Path(result['review_request']).read_text())['items']) == {'2', '3', '4', '5'}
+
+
+def test_collection_x_stops_empty_cursors_and_resumes_new_query_once(tmp_path):
+    args = args_for(tmp_path, brand='Test Motors', model='Echo', brand_catalog=None,
+                    collection_source='x', max_pages=8)
+    backend = FakeBackend([([video(i, 'Test Motors Echo', 90)], str(i)) for i in range(8)])
+    result = pipeline.collect_model(args, backend)
+    assert len(backend.searches) == 4 and not backend.downloads
+    assert result['status'] == 'exhausted'
+    args.query = ['"Test Motors" "Echo" roadtest filter:videos']
+    backend.pages = [([video(8, 'Test Motors Echo', 91)], None)]
+    result = pipeline.collect_model(args, backend)
+    assert result['status'] == 'awaiting_review' and backend.searches[-1] == (args.query[0], None, 1)
+    request = json.loads(Path(result['review_request']).read_text())
+    request['items']['8'].update(decision='rejected', reason='画面不符')
+    args.review_file = tmp_path / 'review.json'
+    args.review_file.write_text(json.dumps(request))
+    assert pipeline.collect_model(args, backend)['status'] == 'exhausted'
+    args.review_file = None
+    assert pipeline.collect_model(args, backend)['status'] == 'exhausted'
+    assert len(backend.searches) == 5
+
+
+def test_collection_x_failure_is_not_retried_until_requested(tmp_path):
+    args = args_for(tmp_path, brand='Test Motors', model='Echo', brand_catalog=None,
+                    collection_source='x', max_pages=1)
+    backend = FakeBackend([([video(1, 'Test Motors Echo', 200)], 'next')])
+    real = backend.download
+    backend.download = lambda *args: (None, 'timeout')
+    failed = pipeline.collect_model(args, backend)
+    assert failed['status'] == 'incomplete' and failed['downloads_this_run'] == 1
+    assert failed['download_failures'] == [dict(source_id='1', error='timeout')]
+    backend.download = real
+    assert pipeline.collect_model(args, backend)['status'] == 'incomplete'
+    assert not backend.downloads
+    args.retry_failed = True
+    pending = pipeline.collect_model(args, backend)
+    assert pending['status'] == 'awaiting_review' and backend.downloads == ['1']
+    request = json.loads(Path(pending['review_request']).read_text())
+    request['items']['1'].update(decision='rejected', reason='车型不符')
+    args.review_file = tmp_path / 'review.json'
+    args.review_file.write_text(json.dumps(request))
+    result = pipeline.collect_model(args, backend)
+    assert result['status'] == 'budget_exhausted' and result['budget'] == 'search_pages'
+    assert len(backend.searches) == 1 and not result['materials']

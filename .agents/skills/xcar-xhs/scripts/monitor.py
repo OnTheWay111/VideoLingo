@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from monitor_telemetry import (DEFAULT_EVENT_FILE, DEFAULT_USAGE_FILE, FLOW_STAGES,
                                read_jsonl, record_usage)
+from candidate_registry import read_registry
 from content_policy import normalize_brand
 from publication_queue import default_queue_path
 from publish_history import PublishedHistory, default_history_path
@@ -252,7 +253,7 @@ class MonitorData:
             events = []
             errors.append("业务事件账本读取失败：" + str(exc))
         try:
-            registry = read_json(self.history_file.with_name("candidate_jobs.json"), {"jobs": {}})
+            registry = read_registry(self.history_file.with_name("candidate_jobs.json"))
             jobs = registry.get("jobs") or {}
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             jobs = {}

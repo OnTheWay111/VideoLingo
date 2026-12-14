@@ -12,13 +12,16 @@ import tempfile
 from pathlib import Path
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, compact=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=path.name + '.', dir=path.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            json.dump(value, handle, ensure_ascii=False, indent=2)
+            if compact:
+                handle.write(json.dumps(value, ensure_ascii=False, separators=(',', ':')))
+            else:
+                json.dump(value, handle, ensure_ascii=False, indent=2)
             handle.write('\n')
             handle.flush()
             os.fsync(handle.fileno())

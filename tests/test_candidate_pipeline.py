@@ -1342,3 +1342,141 @@ def test_wrc_link_is_prioritized_and_preserves_negative_caption_checks():
     assert pipeline.next_search(state) is link
     assert not predownload_reason('The dust was so deep!', ['wrc'], verified_link=True)
     assert predownload_reason('Not today! Test day', ['wrc'], verified_link=True)
+
+
+def test_registry_writes_once_and_recovers_interrupted_delta(tmp_path, monkeypatch):
+    import candidate_registry
+    import os
+    import subprocess
+
+    path = tmp_path / 'candidate_jobs.json'
+    path.write_text(json.dumps({'jobs': {}, 'rejected': {'old': {'reason': '旧记录'}}}))
+    # 模拟在最近一次检查点后直接退出，绕过 finally 和本地镜像写入。
+    script = """
+import os
+from pathlib import Path
+from candidate_registry import updating_registry
+with updating_registry(Path('candidate_jobs.json')) as (registry, save):
+    registry['rejected']['1'] = {'reason': '已淘汰'}
+    save('other', {'status': 'cancelled', 'source_ids': []})
+    os._exit(9)
+"""
+    proc = subprocess.run([sys.executable, '-c', script], cwd=tmp_path,
+                          env={**os.environ, 'PYTHONPATH': str(Path(pipeline.__file__).parent)})
+    assert proc.returncode == 9
+    assert candidate_registry.read_registry(path)['jobs']['other']['status'] == 'cancelled'
+    backend = FakeBackend()
+    args = args_for(tmp_path)
+    result = pipeline.run_pipeline(args, backend)
+    assert backend.downloads == ['2', '3']
+    saved = json.loads(path.read_text())
+    assert set(saved['jobs']) == {'other', result['job_id']}
+    assert set(saved['rejected']) == {'old', '1'}
+    assert not path.with_suffix('.pending.json').exists()
+
+    writes = []
+    write = candidate_registry.atomic_json
+
+    def count(destination, data, **kwargs):
+        writes.append(destination)
+        write(destination, data, **kwargs)
+
+    monkeypatch.setattr(candidate_registry, 'atomic_json', count)
+    args.review_file = review_all(args.out, reject=['2'])
+    backend.pages = [([tweet(4), tweet(5)], None)]
+    assert pipeline.run_pipeline(args, backend)['status'] == 'awaiting_review'
+    assert writes.count(path) == 1
+    assert writes.count(path.with_suffix('.pending.json')) > 1
+    assert set(json.loads(path.read_text())['rejected']) == {'old', '1', '2'}
+
+
+def test_duration_filter_only_skips_definitely_overlong_pages(tmp_path):
+    args = args_for(tmp_path, max_pages=1, max_duration=300)
+    posts = [tweet(i) for i in range(1, 5)]
+    for row, durations in zip(posts, [[300001], [300000], [310000, None], [400000, 1000]]):
+        row['media'] = [dict(type='video', duration_millis=duration) for duration in durations]
+    backend = FakeBackend([(posts, None)])
+    result = pipeline.run_pipeline(args, backend)
+    assert result['status'] == 'awaiting_review' and result['duration_skipped'] == 1
+    assert backend.downloads == ['2', '3', '4']
+    state = json.loads(Path(args.out, 'candidate_state.json').read_text())
+    assert state['queries'][0]['page_sources']['1'] == ['2', '3', '4']
+
+
+@pytest.mark.parametrize('reject_first', [True, False])
+def test_identical_media_deferred_until_first_decision(tmp_path, reject_first):
+    args = args_for(tmp_path, max_downloads=3)
+    backend = FakeBackend([([tweet(i) for i in range(1, 5)], None)])
+    real = backend.download
+
+    def shared(candidate, out):
+        video, error = real(candidate, out)
+        if candidate['id'] == '2':
+            video['file'] = str(out / 'videos' / '1.mp4')
+        return video, error
+
+    backend.download = shared
+    first = pipeline.run_pipeline(args, backend)
+    assert first['status'] == 'awaiting_review'
+    assert backend.frame_calls == ['1', '3']
+    args.review_file = review_all(args.out, reject=['1'] if reject_first else [])
+    args.max_downloads = 4
+    second = pipeline.run_pipeline(args, backend)
+    assert second['status'] == 'awaiting_review'
+    assert backend.frame_calls == (['1', '3', '2', '4'] if reject_first else ['1', '3', '4'])
+    assert second['media_duplicates_skipped'] == int(not reject_first)
+    args.review_file = review_all(args.out)
+    result = pipeline.run_pipeline(args, backend)
+    assert result['status'] == 'complete', result
+    assert set(result['enqueue']['source_ids']) == {'2' if reject_first else '1', '3', '4'}
+    assert backend.downloads == ['1', '2', '3', '4']
+
+
+def test_queued_video_from_different_post_skips_frames_and_refills(tmp_path):
+    args = args_for(tmp_path)
+    old = tmp_path / 'old'
+    old.mkdir()
+    item = finalized_output(old, 'older')
+    publication_queue.PublicationQueue(history_path=args.publish_history).enqueue([item], old)
+    backend = FakeBackend([([tweet(i) for i in range(1, 5)], None)])
+    real = backend.download
+
+    def same_bytes(candidate, out):
+        video, error = real(candidate, out)
+        if candidate['id'] == '1':
+            Path(video['file']).write_bytes(Path(item['video']['file']).read_bytes())
+        return video, error
+
+    backend.download = same_bytes
+    result = pipeline.run_pipeline(args, backend)
+    assert result['status'] == 'awaiting_review' and result['media_duplicates_skipped'] == 1
+    assert backend.frame_calls == ['2', '3', '4']
+    state = json.loads(Path(args.out, 'candidate_state.json').read_text())
+    assert state['items']['1']['media_duplicate'] == 'older'
+
+
+def test_page_history_index_keeps_latest_status_and_rechecks_before_download(tmp_path, monkeypatch):
+    args = args_for(tmp_path, max_pages=1)
+    history = PublishedHistory(args.publish_history)
+    history.add('1', '第一次', status='unconfirmed')
+    history.add('1', '第一次', status='failed')
+    history.add('2', '第二次', status='unconfirmed')
+    backend = FakeBackend([([tweet(i) for i in range(1, 26)], None)])
+    real = backend.search
+
+    def search(*values):
+        history.add('3', '检索期间确认发布')
+        return real(*values)
+
+    calls = []
+    check = PublishedHistory.check
+
+    def count(self, source_id=None, title=None):
+        calls.append(source_id)
+        return check(self, source_id, title)
+
+    backend.search = search
+    monkeypatch.setattr(PublishedHistory, 'check', count)
+    assert pipeline.run_pipeline(args, backend)['status'] == 'awaiting_review'
+    assert backend.downloads == ['1', '4', '5']
+    assert calls == ['1', '3', '4', '5']

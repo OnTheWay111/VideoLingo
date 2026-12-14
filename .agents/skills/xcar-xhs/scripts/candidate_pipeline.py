@@ -18,10 +18,11 @@ import brand_catalog
 from brand_collection import collect_model, collection_target
 from caption_models import caption_duplicate, model_index
 from candidate_pool import enqueue_finalized
+from candidate_registry import updating_registry
 from candidate_review import (ACTION_SERIES, EDITORIAL_REVIEW_VERSION, candidate_sort_key,
                               content_digest, file_digest, validate_editorial_review)
 from content_policy import (BRAND_SERIES, SCORE_THRESHOLD, compact_video_title, content_duplicate, content_identity,
-                            engagement_total, normalize_brand, normalized, strip_repeated_discussion)
+                            engagement_total, normalize_brand, normalized, overlong_media_reason, strip_repeated_discussion)
 from finalize import apply_publish_content, candidate_result, finalize, load_publish, recover_finalization
 from publication_queue import PublicationQueue, WAITING_STATUSES
 from publication_runtime import atomic_json
@@ -416,6 +417,11 @@ def apply_reviews(state, path, out, registry):
                      path=Path(state['history_file']).with_name('monitor_events.jsonl'))
 
 
+def queue_media(queued):
+    return {digest: row['source_id'] for row in queued
+            if (digest := ((row.get('item') or {}).get('verification') or {}).get('video_sha256'))}
+
+
 def reconcile_approved(state, history, queue):
     """每次恢复及定稿前重新判重，淘汰结果不会丢失。"""
     accepted, brands = [], set()
@@ -423,6 +429,7 @@ def reconcile_approved(state, history, queue):
     approved = sorted((e for e in state['items'].values() if e['status'] == 'approved'),
                       key=lambda e: candidate_sort_key(e['item']))
     events = race_index(records, queued, []) if any(e['item'].get('topic_series_id') == RACE_HUMOR for e in approved) else {}
+    known_media = queue_media(queued)
     for entry in approved:
         item = entry['item']
         source_id = str(item['candidate']['id'])
@@ -437,6 +444,9 @@ def reconcile_approved(state, history, queue):
         brand = normalize_brand(item['brand'])
         reason = ('原帖已发布或已入池' if history.check(source_id=source_id) or existing else
                   duplicate['reason'] if duplicate else '同品牌每批最多一条' if brand in brands else '')
+        digest = entry.get('video_sha256')
+        if digest in known_media and known_media[digest] != source_id:
+            reason = reason or '不同原帖使用相同视频：' + known_media[digest]
         target = state['plan'].get('brand_target')
         if target and not reason:
             for record in queued:
@@ -446,9 +456,6 @@ def reconcile_approved(state, history, queue):
                 if brand_catalog.matches_identity(target, other):
                     reason = '同车型已在候选池：' + record['source_id']
                     break
-                if (other.get('verification') or {}).get('video_sha256') == entry['video_sha256']:
-                    reason = '不同原帖使用相同视频：' + record['source_id']
-                    break
         profile = incident_profile(item)
         if profile and profile['key'] in events:
             reason = reason or '已有同一正赛插曲：' + profile['key']
@@ -457,6 +464,8 @@ def reconcile_approved(state, history, queue):
             entry.update(status='rejected', reason=reason)
         else:
             accepted.append(item)
+            if digest:
+                known_media[digest] = source_id
             brands.add(brand)
             if profile:
                 events[profile['key']] = profile
@@ -517,8 +526,7 @@ def run_pipeline(args, backend=None):
     deadline = time.monotonic() + args.max_seconds
     backend = backend or Backend(args)
     # 全局生产锁保护任务预约与源 ID，占用至本次调用结束，不跨审核等待持锁。
-    with locked_history(registry_path.with_suffix('.lock'), create=True):
-        registry = read_json(registry_path, {'jobs': {}, 'rejected': {}})
+    with updating_registry(registry_path) as (registry, save_job):
         state = read_json(state_path, None)
         # 全局登记是原子检查点的主副本，本地文件是方便审核的镜像。
         registered = next((job for job in registry['jobs'].values() if job.get('out_dir') == str(out)), None)
@@ -620,16 +628,21 @@ def run_pipeline(args, backend=None):
         if not args.cancel and state['status'] not in ('complete', 'cancelled'):
             narrow_mechanism_queries(state)
 
+        saved_plan = None
+
         def checkpoint():
+            nonlocal saved_plan
             state['updated_at'] = now()
-            registry['jobs'][state['job_id']] = {
+            job = {
                 'plan': state['plan'], 'target': state['target'], 'status': state['status'],
                 'out_dir': str(out), 'source_ids': [key for key, value in state['items'].items()
                     if value['status'] in ('downloading', 'downloaded', 'awaiting_review', 'approved', 'frame_failed')],
-                'updated_at': state['updated_at'], 'checkpoint': copy.deepcopy(state)}
-            atomic_json(registry_path, registry)
+                'updated_at': state['updated_at'], 'checkpoint': state}
+            save_job(state['job_id'], job)
             atomic_json(state_path, state)
-            atomic_json(out / 'topic_plan.json', state['plan'])
+            if saved_plan != state['plan']:
+                atomic_json(out / 'topic_plan.json', state['plan'])
+                saved_plan = copy.deepcopy(state['plan'])
 
         def finish(status, error=None, *, budget=None):
             state['status'] = status
@@ -642,6 +655,8 @@ def run_pipeline(args, backend=None):
                       'rejected': sum(e['status'] == 'rejected' for e in state['items'].values()),
                       'retryable_failed': sum(e['status'] in ('download_failed', 'frame_failed') for e in state['items'].values()),
                       'pages_used': state['pages'], 'downloads_attempted': state['downloads'],
+                      'duration_skipped': sum('duration_skip' in e for e in state['items'].values()),
+                      'media_duplicates_skipped': sum('media_duplicate' in e for e in state['items'].values()),
                       'empty_series_pages': state.get('empty_series_pages', {}),
                       'model_duplicates_skipped': sum('model_duplicate' in e for e in state['items'].values()),
                       'series_mismatch_skipped': len(state.get('series_skips', {})),
@@ -746,6 +761,8 @@ def run_pipeline(args, backend=None):
                                           if items.get(sid, {}).get('status') == 'approved'
                                           and items[sid].get('series_id') == RACE_HUMOR)
                 records = latest_records(history.records())
+                published = {str(row.get('source_id')) for row in records
+                             if row.get('status', 'published') in ACTIVE_STATUSES}
                 target = state['plan'].get('brand_target')
                 if target:
                     existing = next((e for e in queued if e['status'] in WAITING_STATUSES
@@ -794,6 +811,10 @@ def run_pipeline(args, backend=None):
                     candidates.sort(key=lambda e: not e.get('race_query', '').startswith('wrc-post:'))
                 if candidates:
                     # 每次准备补足目标所需的审核任务，然后交给 Agent。
+                    known_media = queue_media(queued)
+                    known_media.update({e['video_sha256']: sid for sid, e in state['items'].items()
+                                        if e['status'] == 'approved' and e.get('video_sha256')})
+                    pending_media = set()
                     pending = 0
                     for entry in candidates:
                         if (pending and state.get('race_leagues') == ['wrc']) or len(approved) + pending >= state['target']:
@@ -816,6 +837,8 @@ def run_pipeline(args, backend=None):
                             continue
                         if entry['status'] == 'discovered':
                             if state['downloads'] >= args.max_downloads:
+                                if pending:
+                                    break
                                 return finish('budget_exhausted', '累计下载尝试预算耗尽；可提高 --max-downloads 后恢复')
                             state['downloads'] += 1
                             entry['status'] = 'downloading'
@@ -838,14 +861,26 @@ def run_pipeline(args, backend=None):
                             checkpoint()
                             continue
                         if time.monotonic() >= deadline:
+                            if pending:
+                                break
                             return finish('budget_exhausted', '时间预算耗尽，已下载素材保留，下次继续抽帧')
                         args.operation_timeout = max(1, int(deadline - time.monotonic()))
                         try:
+                            digest = file_digest(item['video']['file'])
+                            if digest in known_media:
+                                entry.update(status='skipped', media_duplicate=known_media[digest],
+                                             reason='不同原帖使用相同视频：' + known_media[digest])
+                                checkpoint()
+                                continue
+                            if digest in pending_media:
+                                # 保留第二个原帖。首帖证据不足时，仍可用它独立审核。
+                                continue
                             item['frames'] = backend.frames(item, out)
                             if not item['frames']:
                                 raise ValueError('抽帧未产出有效图片')
                             entry['status'] = 'awaiting_review'
-                            entry['video_sha256'] = file_digest(item['video']['file'])
+                            entry['video_sha256'] = digest
+                            pending_media.add(digest)
                             pending += 1
                             record_event('candidate', 'download_frames', state['job_id'], source_id,
                                          event_id='%s:%s:download_frames' % (state['job_id'], source_id),
@@ -916,7 +951,7 @@ def run_pipeline(args, backend=None):
                     reason = (engagement_reason or
                               registry['rejected'].get(source_id, {}).get('reason') or
                               ('原帖已入池或被预约' if source_id in occupied else '') or
-                              ('已发布或待确认' if history.check(source_id=source_id) else '') or
+                              ('已发布或待确认' if source_id in published else '') or
                               forbidden_topic_match(candidate))
                     state['items'][source_id] = {'status': 'skipped' if reason else 'discovered',
                                                   'reason': reason,
@@ -925,6 +960,9 @@ def run_pipeline(args, backend=None):
                     if series == RACE_HUMOR:
                         entry['race_query'] = query['query']
                     if not reason:
+                        if duration_reason := overlong_media_reason(candidate, args.max_duration):
+                            entry.update(status='skipped', duration_skip=True, reason=duration_reason)
+                            continue
                         screen_series(entry, state)
                         screen_caption(entry, state, models, recent, events)
                         if entry['status'] == 'discovered':
@@ -992,7 +1030,8 @@ def build_parser():
     parser.add_argument('--review-file', help='Agent 完成的 review_request.json 副本')
     parser.add_argument('--max-pages', type=int,
                         help='累计成功搜索页数上限，常规任务默认 12，品牌名录每车型默认 3')
-    parser.add_argument('--max-downloads', type=int, default=15)
+    parser.add_argument('--max-downloads', type=int, default=15,
+                        help='下载尝试上限，常规任务按累计次数，品牌车型按每次运行统计')
     parser.add_argument('--max-seconds', type=int, default=600)
     parser.add_argument('--cancel', action='store_true')
     parser.add_argument('--retry-failed', action='store_true', help='显式重试下载/抽帧失败')

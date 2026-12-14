@@ -5,6 +5,7 @@ from collections import Counter
 from datetime import date, timedelta, timezone
 from pathlib import Path
 
+from candidate_registry import read_registry
 from content_policy import parse_datetime
 from publish_history import default_history_path
 from query_schedule import historical_pages, prior_query_yield, query_key, select_query
@@ -84,7 +85,7 @@ def main():
     args = parser.parse_args()
     if args.first_pages < 1:
         parser.error('--first-pages 必须为正整数')
-    jobs = list(json.loads(args.jobs.read_text())['jobs'].values())
+    jobs = list(read_registry(args.jobs)['jobs'].values())
     entries = json.loads(args.queue.read_text())['entries']
     print(json.dumps(replay(jobs, entries, args.date, args.first_pages), ensure_ascii=False, indent=2))
 
